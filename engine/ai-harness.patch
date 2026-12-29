@@ -1,0 +1,4340 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 48f4f6b2029d8346c459b4feea520d912823d9b0..d41de066acdf282913cfdb7d0e617c9d52ec566b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -143,6 +143,12 @@ license = "GPL-3.0-only"
+ name = "vera20k"
+ path = "src/main.rs"
+ 
++[[bin]]
++name = "coop-start"
++path = "src/bin/coop-start.rs"
++test = false
++bench = false
++
+ # Headless, JSON-emitting asset browser for automated callers.
+ [[bin]]
+ name = "asset"
+diff --git a/src/Cargo.toml b/src/Cargo.toml
+index 9c176e7bca077fe7cda64ea815d8c751b0794894..acb19b52e4fd2ef9f62210f8c553e151926b0f17 100644
+--- a/src/Cargo.toml
++++ b/src/Cargo.toml
+@@ -21,6 +21,10 @@ path = "core_lib.rs"
+ name = "scenario-check"
+ path = "bin/scenario-check.rs"
+ 
++[[bin]]
++name = "terrain-runs"
++path = "bin/terrain-runs.rs"
++
+ [[bin]]
+ name = "parity-digest"
+ path = "bin/parity-digest.rs"
+diff --git a/src/app/frontend/desktop_options/controls.rs b/src/app/frontend/desktop_options/controls.rs
+index 37fb0d82b9bc70ee62473a4ebf3651f05adb00b7..c0965c15595015d3e59d25081b747bde3122c3c8 100644
+--- a/src/app/frontend/desktop_options/controls.rs
++++ b/src/app/frontend/desktop_options/controls.rs
+@@ -161,6 +161,13 @@ fn list(id: List, p: &mut Profile, change: Option<&Value>, devices: &Devices) ->
+             ui::ColorVisionMode::label,
+             choose_color_vision
+         ),
++        List::RenderGpu => select(
++            p.render_gpu().to_string(),
++            crate::util::config::adapter_choices().iter().cloned(),
++            change, String::clone,
++            |v| if v.is_empty() { tr("VERA:GraphicsApiAuto") } else { v.clone() },
++            |v| p.choose_render_gpu(v),
++        ),
+         List::GraphicsApi => field!(
+             p.graphics_api(),
+             ui::GraphicsApi::choices(),
+diff --git a/src/app/frontend/shell_layout.rs b/src/app/frontend/shell_layout.rs
+index 909b2798d608edec3e80f06109c84e2363e609b0..78d140607061360070b8765d7d5fa4707103682f 100644
+--- a/src/app/frontend/shell_layout.rs
++++ b/src/app/frontend/shell_layout.rs
+@@ -585,6 +585,7 @@ pub fn launcher_options_layout(
+         crate::app::renderer_state::match_zoom_geometry(platform, &renderer.gpu, options_profile);
+     layout
+         .with_battle_frame((battle.src_width, battle.src_height))
++        .with_launcher_size(options_profile.mo_battle_size())
+         .with_screen_density(platform.window.scale_factor())
+ }
+ 
+diff --git a/src/app/frontend/spawn_ini_tests.rs b/src/app/frontend/spawn_ini_tests.rs
+index f44dc92db9e408b9436926832efd03d89dbde1be..a80aa622748a44bdb8fe9306bd9a727c6534ffa5 100644
+--- a/src/app/frontend/spawn_ini_tests.rs
++++ b/src/app/frontend/spawn_ini_tests.rs
+@@ -870,6 +870,34 @@ fn a_room_file_allows_bare_retail_map_name_without_staged_file() {
+     }
+ }
+ 
++#[test]
++fn multi2_bot_keeps_its_own_seat_with_another_allied_computer() {
++    let room = SKIRMISH.split("[Multi1_Alliances]").next().unwrap()
++        .replace("AIPlayers=2", "AIPlayers=3")
++        .replace("[HouseHandicaps]", "[HouseHandicaps]\nMulti4=1")
++        .replace("[HouseCountries]", "[HouseCountries]\nMulti4=0")
++        .replace("[HouseColors]", "[HouseColors]\nMulti4=7");
++    let digest = "ab".repeat(32);
++    let bot = format!("[HouseBots]\nMulti2=LocalCommander.wasm\n[HouseBotDigests]\nMulti2={digest}\n");
++    for teams in [
++        "[HouseTeams]\nMulti1=0\nMulti2=0\nMulti3=0\nMulti4=1\n",
++        "[Multi1_Alliances]\nHouseAllyOne=1\nHouseAllyTwo=2\n\
++         [Multi2_Alliances]\nHouseAllyOne=0\nHouseAllyTwo=2\n\
++         [Multi3_Alliances]\nHouseAllyOne=0\nHouseAllyTwo=1\n",
++    ] {
++        let request = SpawnRequest::parse(&format!("{room}{teams}{bot}")).unwrap();
++        let SpawnGame::Skirmish(session) = request.game else {
++            panic!("expected skirmish")
++        };
++        assert_eq!(session.bot_seats().len(), 1);
++        assert_eq!(session.bot_seats()[0].raw_slot_index, 1);
++        assert_eq!(session.opponents[0].team, session.local_slot().team);
++        assert_eq!(session.opponents[1].team, session.local_slot().team);
++        assert_ne!(session.opponents[2].team, session.local_slot().team);
++        assert!(session.house_roster_is_consistent());
++    }
++}
++
+ /// `[HouseBots]` seats a bot module on a computer player, with its digest
+ /// from `[HouseBotDigests]` (RFC 0001 6j); the launch carries both, so every
+ /// network peer's launch names the same bytes. A human's seat, or a bot
+diff --git a/src/app/initialize.rs b/src/app/initialize.rs
+index 843a9b54f4fdda11afe80ff5300d753396b0003f..56e99b31adc0f7f05f7ff158d4f069986951fed9 100644
+--- a/src/app/initialize.rs
++++ b/src/app/initialize.rs
+@@ -436,6 +436,12 @@ impl App {
+             options_load.startup_shell_screen,
+         );
+         let mut options_profile = options_load.retained_profile;
++        if capture_dimensions.is_none()
++            && !hidden_spawn_window
++            && let Some(path) = std::env::var_os("VERA20K_MO_VIDEO")
++        {
++            options_profile.load_mo_video(std::path::Path::new(&path));
++        }
+         // RA2 mode holds for the whole launch, as the mod does: an online room's
+         // pinned edition overrides `-ra2` and VERA.INI's saved edition; outside
+         // a room, the `-ra2` switch or saved edition applies before any archive
+@@ -597,7 +603,10 @@ impl App {
+         // was left, as gamemd's shell does (`WinMain` 006BD9B5,
+         // `RetailOptionsLoad`); VERA opens it at 1024x768 where gamemd's shell
+         // is 800x600 (`player_launch_window_size`).
+-        let inner_size: winit::dpi::Size = if capture {
++        let inner_size: winit::dpi::Size = if let Some((w, h)) = options_profile.mo_battle_size() {
++            // MO game pixels are physical, even when the desktop uses 150% DPI.
++            PhysicalSize::new(w, h).into()
++        } else if capture {
+             PhysicalSize::new(window_width, window_height).into()
+         } else {
+             winit::dpi::LogicalSize::new(window_width, window_height).into()
+@@ -644,7 +653,11 @@ impl App {
+         // A player window shrinks no further than VERA's smallest offered
+         // window size, 800x600. Internal retail 640x480 art remains available
+         // to the startup shell and sealed capture paths.
+-        if !capture {
++        if options_profile.mo_battle_size().is_some() {
++            window_attrs = window_attrs
++                .with_decorations(!options_profile.mo_borderless())
++                .with_min_inner_size(PhysicalSize::new(640, 480));
++        } else if !capture {
+             window_attrs = window_attrs.with_min_inner_size(winit::dpi::LogicalSize::new(800, 600));
+         }
+         // The Wayland app ID and X11 class, which the AppImage's desktop entry
+@@ -753,6 +766,8 @@ impl App {
+         // An invisible spawn test window renders into the same offscreen
+         // target as a hidden capture: it has no presentable swapchain.
+         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
++        let _ = crate::util::config::PREFERRED_ADAPTER.set(options_profile.render_gpu().to_owned());
++        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+         let named_api = options_profile.graphics_api().backend();
+         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+         let first_backends = crate::app::persistence::startup_backend::backends(
+diff --git a/src/app/input/pause_menu.rs b/src/app/input/pause_menu.rs
+index 92bee3fad9c4e7330878f3e0bcab19b05602053a..54a423399c95c9ffca6f5d54cef6f1140ba8711c 100644
+--- a/src/app/input/pause_menu.rs
++++ b/src/app/input/pause_menu.rs
+@@ -287,6 +287,7 @@ pub fn options_page_layout(
+             page.dialog.menu_plan(),
+         )
+         .with_battle_frame((battle.src_width, battle.src_height))
++        .with_launcher_size(settings.mo_battle_size())
+         .with_screen_density(platform.window.scale_factor()),
+     )
+ }
+diff --git a/src/app/match_runtime/sim_tick_driver.rs b/src/app/match_runtime/sim_tick_driver.rs
+index 9a26a088d5b46901d9475a7f720ae618e2bbc3a2..3ae36f9e94aad5e51e22a7e9afa3551834dfe8c9 100644
+--- a/src/app/match_runtime/sim_tick_driver.rs
++++ b/src/app/match_runtime/sim_tick_driver.rs
+@@ -4554,6 +4554,14 @@ pub(crate) fn apply_trigger_effects(
+                 }
+             }
+             TriggerEffect::LocalizedMessage { csf_label } => {
++                // Tap only dispatched HUD messages, never untriggered map actions.
++                if let Some(rt) = state.match_state.sim_runtime.runtime() {
++                    crate::app::ui_modules::capture_mission_message(
++                        rt.simulation.session().binary_frame(),
++                        &state.strings,
++                        csf_label,
++                    );
++                }
+                 let mut sounds = UiSounds::default();
+                 let mut ctx = state.match_state.message_ctx_match_rules(
+                     &state.platform,
+diff --git a/src/app/persistence/launcher_apply.rs b/src/app/persistence/launcher_apply.rs
+index 0dbb51b04fe77d524131a3a2cbc583e1ae55b2ea..7d856206f0dd9eee2e21901ecba76389861553b7 100644
+--- a/src/app/persistence/launcher_apply.rs
++++ b/src/app/persistence/launcher_apply.rs
+@@ -66,6 +66,11 @@ pub(crate) fn dispatch_launcher_preview_event(
+         // Read at the next start (`startup_backend`): this launch keeps the
+         // API it draws through.
+         E::GraphicsApiSelected(api) => settings.choose_graphics_api(api),
++        E::RenderGpuSelected(index) => {
++            if let Some(name) = crate::util::config::adapter_choices().get(index) {
++                settings.choose_render_gpu(name.clone());
++            }
++        }
+         // The final-frame pass reads the profile every frame; no atlas or
+         // ramp has to be rebuilt.
+         E::ColorVisionModeSelected(mode) => settings.choose_color_vision(mode),
+diff --git a/src/app/persistence/options/launcher.rs b/src/app/persistence/options/launcher.rs
+index c70052c5cc8e91f071eb57367d28715fc7531ef6..2d32fb24943dddec5707e0fbfc3dd45c9382aec9 100644
+--- a/src/app/persistence/options/launcher.rs
++++ b/src/app/persistence/options/launcher.rs
+@@ -31,6 +31,8 @@ pub fn launcher_values_from_profile(
+         npatch: profile.npatch(),
+         phobos: profile.phobos(),
+         graphics_api: profile.graphics_api(),
++        render_gpu: crate::util::config::adapter_choices().iter()
++            .position(|name| name.eq_ignore_ascii_case(profile.render_gpu())).unwrap_or(0),
+         color_vision: profile.color_vision(),
+         font: profile.font(),
+         left_support_power_layout: profile.left_support_power_layout(),
+diff --git a/src/app/persistence/options_profile.rs b/src/app/persistence/options_profile.rs
+index d8a894c7d0f5de161a004540f2e110b23105cf7d..ea0ae3065b3e2bd5ba8cab31b0057a169fc4970c 100644
+--- a/src/app/persistence/options_profile.rs
++++ b/src/app/persistence/options_profile.rs
+@@ -123,6 +123,9 @@ pub struct RetailOptionsProfile {
+     // [Video]
+     screen_width: i32,
+     screen_height: i32,
++    /// Transient physical battle size requested by the MO launcher. Not a VERA.INI option.
++    mo_battle_size: Option<(u32, u32)>,
++    mo_borderless: bool,
+     stretch_movies: bool,
+     /// Read and retained, but deliberately omitted by the native writer. The
+     /// main-menu code HIRES toggles it.
+@@ -237,6 +240,7 @@ pub struct RetailOptionsProfile {
+     /// manifest's enabled alias: the VERA emblem on a radar (`docs/en/android.md`).
+     vera_icon: bool,
+     /// `[VERA] GraphicsAPI=`: see [`GraphicsApi`]. `auto` by default.
++    render_gpu: String,
+     graphics_api: GraphicsApi,
+     /// `[VERA] HdRadar=`: when the sidebar draws at a whole multiple of its
+     /// pixels, the radar draws at that multiple too (`render::radar::hd`).
+@@ -616,6 +620,8 @@ impl Default for RetailOptionsProfile {
+             tooltips: true,
+             screen_width: SCREEN_SIZE_UNSET,
+             screen_height: SCREEN_SIZE_UNSET,
++            mo_battle_size: None,
++            mo_borderless: false,
+             stretch_movies: false,
+             allow_hi_res_modes: false,
+             allow_mode_toggle: false,
+@@ -656,6 +662,7 @@ impl Default for RetailOptionsProfile {
+             right_click_orders: false,
+             lock_cursor: false,
+             vera_icon: cfg!(target_os = "android"),
++            render_gpu: String::new(),
+             graphics_api: GraphicsApi::Auto,
+             hd_radar: false,
+             smooth_sidebar: false,
+@@ -750,7 +757,7 @@ pub struct FormattedProfileSections {
+     pub network: [(&'static str, String); 4],
+     /// VERA's own section, written after the native ones.
+     /// Android also stores the gesture choice and the two targeting offsets.
+-    pub vera: [(&'static str, String); 91 + 3 * cfg!(target_os = "android") as usize],
++    pub vera: [(&'static str, String); 92 + 3 * cfg!(target_os = "android") as usize],
+ }
+ 
+ impl RetailOptionsLoad {
+@@ -914,6 +921,96 @@ impl RetailOptionsProfile {
+         }
+     }
+ 
++    /// Import only video settings. Never load MO gameplay, paths or renderer overrides.
++    pub fn load_mo_video(&mut self, path: &Path) {
++        fn read_ini(path: &Path) -> Option<IniFile> {
++            // The retail byte reader drops a final unterminated line. Launcher
++            // and renderer files can be written without a trailing newline.
++            let mut bytes = std::fs::read(path).ok()?;
++            bytes.push(b'\n');
++            IniFile::from_bytes(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
++        }
++        let Some(ini) = read_ini(path) else {
++            log::warn!("MO video: cannot load {}", path.display());
++            return;
++        };
++        self.apply_mo_video(&ini);
++        // Only the active renderer owns these switches (MO Resources/Renderers.ini).
++        // Do not let a stale ddraw.ini change a different renderer's launch.
++        if self.mo_battle_size.is_some()
++            && let Some(compat) = ini.section("Compatibility")
++        {
++            let renderer = compat.read_string("Renderer", "", 64);
++            let file = match renderer.to_ascii_lowercase().as_str() {
++                "cnc_ddraw" => Some(("ddraw.ini", "ddraw")),
++                "dxwnd" => Some(("dxwnd.ini", "DxWnd")),
++                _ => None,
++            };
++            if let Some((name, section)) = file
++                && let Some(config) = read_ini(&path.with_file_name(name))
++                && let Some(values) = config.section(section)
++            {
++                if name == "ddraw.ini" {
++                    self.full_screen = !values.read_bool("windowed", !self.full_screen);
++                    self.mo_borderless = !values.read_bool("border", !self.mo_borderless);
++                } else {
++                    self.full_screen = !values.read_bool("RunInWindow", !self.full_screen);
++                    self.mo_borderless = values.read_bool("NoWindowFrame", self.mo_borderless);
++                }
++            }
++        }
++        log::info!(
++            "MO video: requested {:?}, fullscreen={}, borderless={}, detail={} from {}",
++            self.mo_battle_size,
++            self.full_screen,
++            self.mo_borderless(),
++            self.detail_level,
++            path.display()
++        );
++    }
++
++    fn apply_mo_video(&mut self, ini: &IniFile) {
++        let options = ini.section(OPTIONS_SECTION);
++        let video = ini.section(VIDEO_SECTION);
++        if let Some(section) = options {
++            self.detail_level = section
++                .read_int("DetailLevel", self.detail_level)
++                .clamp(0, 2);
++        }
++        if [options, video]
++            .into_iter()
++            .flatten()
++            .any(|s| s.read_bool("ForceLowestDetailLevel", false))
++        {
++            self.detail_level = 0;
++        }
++        let Some(video) = video else { return };
++        let w = video.read_int("ScreenWidth", 0);
++        let h = video.read_int("ScreenHeight", 0);
++        if !(640..=16384).contains(&w) || !(480..=16384).contains(&h) {
++            log::warn!("MO video: invalid game size {w}x{h}, keeping VERA display defaults");
++            return;
++        }
++        self.screen_width = w;
++        self.screen_height = h;
++        self.mo_battle_size = Some((w as u32, h as u32));
++        self.full_screen = !video.read_bool(
++            "Windowed",
++            video.read_bool("Video.Windowed", !self.full_screen),
++        );
++        self.mo_borderless = video.read_bool("NoWindowFrame", false);
++        self.zoom = Zoom::Auto;
++        self.original_shape = false;
++    }
++
++    pub fn mo_borderless(&self) -> bool {
++        !self.full_screen && self.mo_borderless
++    }
++
++    pub fn mo_battle_size(&self) -> Option<(u32, u32)> {
++        self.mo_battle_size
++    }
++
+     /// Apply all modeled fields through the shared native typed-reader service.
+     /// Missing sections/keys preserve the current field value.
+     pub fn apply_ini(&mut self, ini: &IniFile) {
+@@ -1034,6 +1131,9 @@ impl RetailOptionsProfile {
+             }
+             self.lock_cursor = vera.read_bool(LOCK_CURSOR_KEY, self.lock_cursor);
+             self.vera_icon = vera.read_bool("VeraIcon", self.vera_icon);
++            if let Some(value) = vera.read_name("RenderGPU", 256) {
++                self.render_gpu = if value.eq_ignore_ascii_case("auto") { String::new() } else { value.to_owned() };
++            }
+             if let Some(value) = vera.read_name("GraphicsAPI", 32) {
+                 self.graphics_api = GraphicsApi::from_ini_value(value);
+             }
+@@ -1390,6 +1490,7 @@ impl RetailOptionsProfile {
+                 ("AudioOutput", self.audio_output.clone()),
+                 (LOCK_CURSOR_KEY, format_bool(self.lock_cursor).to_string()),
+                 ("VeraIcon", format_bool(self.vera_icon).to_string()),
++                ("RenderGPU", if self.render_gpu.is_empty() { "Auto".to_string() } else { self.render_gpu.clone() }),
+                 ("GraphicsAPI", self.graphics_api.ini_value().to_owned()),
+                 ("HealthBars", self.health_bars.ini_value().to_string()),
+                 ("Ares", self.ares.ini_value().to_string()),
+@@ -1879,6 +1980,14 @@ impl RetailOptionsProfile {
+     pub fn vera_icon(&self) -> bool {
+         self.vera_icon
+     }
++    pub fn render_gpu(&self) -> &str {
++        &self.render_gpu
++    }
++
++    pub fn choose_render_gpu(&mut self, name: String) {
++        self.render_gpu = name;
++    }
++
+     pub fn graphics_api(&self) -> GraphicsApi {
+         self.graphics_api
+     }
+@@ -2887,6 +2996,75 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn mo_video_reads_game_pair_and_only_display_settings() {
++        let mut profile =
++            RetailOptionsProfile::from_ini_text("[VERA]\nZoom=300\nOriginalShape=yes\n");
++        let speed = profile.game_speed;
++        let ini = IniFile::from_bytes(b"[Video]\nScreenWidth=1920\nScreenHeight=1080\nClientResolutionX=3840\nClientResolutionY=2160\nWindowed=False\n[Options]\nDetailLevel=1\nGameSpeed=99\n").unwrap();
++        profile.apply_mo_video(&ini);
++        assert_eq!(profile.mo_battle_size(), Some((1920, 1080)));
++        assert_eq!(profile.screen_size(), (1920, 1080));
++        assert!(profile.full_screen());
++        assert_eq!(profile.zoom(), Zoom::Auto);
++        assert!(!profile.original_shape());
++        assert_eq!(profile.detail_level(), 1);
++        assert_eq!(profile.game_speed, speed);
++        let ini = IniFile::from_bytes(b"[Video]\nScreenWidth=1280\nScreenHeight=720\nWindowed=True\nForceLowestDetailLevel=True\n[Options]\nDetailLevel=2\n").unwrap();
++        profile.apply_mo_video(&ini);
++        assert_eq!(profile.mo_battle_size(), Some((1280, 720)));
++        assert!(!profile.full_screen());
++        assert_eq!(profile.detail_level(), 0);
++    }
++
++    #[test]
++    #[cfg(not(target_arch = "wasm32"))]
++    fn mo_video_active_renderer_owns_window_switches() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("RA2MO.ini");
++        let ddraw = dir.path().join("ddraw.ini");
++        let game = "[Options]\nDetailLevel=2\n[Video]\nScreenWidth=1920\nScreenHeight=1080\nWindowed=False\n[Compatibility]\nRenderer=";
++        std::fs::write(&path, format!("{game}CnC_DDraw\n")).unwrap();
++        let mut profile =
++            RetailOptionsProfile::from_ini_text("[VERA]\nRenderGPU=NVIDIA GeForce RTX 3070\n");
++        for (windowed, border) in [(true, true), (true, false), (false, false)] {
++            std::fs::write(
++                &ddraw,
++                format!("[ddraw]\nwidth=0\nheight=0\nwindowed={windowed}\nborder={border}\n"),
++            )
++            .unwrap();
++            profile.load_mo_video(&path);
++            assert_eq!(profile.mo_battle_size(), Some((1920, 1080)));
++            assert_eq!(profile.full_screen(), !windowed);
++            assert_eq!(profile.mo_borderless(), windowed && !border);
++            assert_eq!(profile.detail_level(), 2);
++            assert_eq!(profile.render_gpu(), "NVIDIA GeForce RTX 3070");
++        }
++        std::fs::write(&path, format!("{game}DxWnd\n")).unwrap();
++        std::fs::write(dir.path().join("dxwnd.ini"), "[DxWnd]\nRunInWindow=1\nNoWindowFrame=1").unwrap();
++        profile.load_mo_video(&path);
++        assert!(profile.mo_borderless());
++        std::fs::write(&path, format!("{game}Default\n")).unwrap();
++        profile.load_mo_video(&path);
++        assert!(profile.full_screen());
++    }
++
++    #[test]
++    fn mo_video_rejects_invalid_size_pair() {
++        for w in ["", "-1", "0", "9999999"] {
++            let mut profile = RetailOptionsProfile::default();
++            let before = profile.screen_size();
++            let ini = IniFile::from_bytes(
++                format!("[Video]\nScreenWidth={w}\nScreenHeight=1080\nWindowed=False\n").as_bytes(),
++            )
++            .unwrap();
++            profile.apply_mo_video(&ini);
++            assert_eq!(profile.mo_battle_size(), None);
++            assert_eq!(profile.screen_size(), before);
++            assert!(!profile.full_screen());
++        }
++    }
++
+     #[test]
+     fn client_font_round_trips_and_defaults_to_classic() {
+         let startup = RetailStartupOptions::default();
+diff --git a/src/app/renderer_state.rs b/src/app/renderer_state.rs
+index 2242351fbf042057030ae215b0a96b545d96149b..8e71b750c430bd4d57a5f285c8f436bc009ade1a 100644
+--- a/src/app/renderer_state.rs
++++ b/src/app/renderer_state.rs
+@@ -836,6 +836,11 @@ pub fn match_zoom_geometry(
+     let (percent, shape) = if let Some(capture) = platform.capture.choices() {
+         let zoom = capture.zoom;
+         (zoom.percent(width, height), FrameShape::Window)
++    } else if !original_shape
++        && profile.zoom() == Zoom::Auto
++        && let Some(size) = profile.mo_battle_size()
++    {
++        return ZoomGeometry::fit_battle(width, height, size);
+     } else if original_shape {
+         (
+             profile.zoom().percent_at_density(width, height, density),
+@@ -865,6 +870,15 @@ pub fn sync_zoom_pass(
+     }
+     let (width, height) = (renderer.gpu.config().width, renderer.gpu.config().height);
+     let geometry = match_zoom_geometry(platform, &renderer.gpu, profile);
++    if profile.mo_battle_size().is_some() {
++        log::info!(
++            "MO video: surface={width}x{height}, battle={}x{}, scale={}%, detail={}",
++            geometry.src_width,
++            geometry.src_height,
++            geometry.percent,
++            profile.detail_level()
++        );
++    }
+     if geometry.is_whole_window(width, height) {
+         renderer.upscale_pass = None;
+     } else if let Some(pass) = renderer.upscale_pass.as_mut() {
+diff --git a/src/app/ui_modules/mod.rs b/src/app/ui_modules/mod.rs
+index 1c140f25e4fcd7e4e2fd84bd4338fcf5e4b2b317..85e8f7260a0e03efd408d60ceed3c806a30d4338 100644
+--- a/src/app/ui_modules/mod.rs
++++ b/src/app/ui_modules/mod.rs
+@@ -75,6 +75,8 @@
+ pub(crate) mod field;
+ pub(crate) mod host;
+ pub(crate) mod local;
++mod offline_agent;
++pub use offline_agent::capture_mission_message;
+ pub mod paint;
+ pub(crate) mod reads;
+ pub(crate) mod status;
+@@ -1088,7 +1090,7 @@ pub fn install(
+         }
+     }
+     ui.pending_lines = lines;
+-    if !ui.slots.is_empty() {
++    if !ui.slots.is_empty() || offline_agent::listening() {
+         // The simulation cannot see client modules: a match whose only
+         // modules are `ui.wasm` still needs the `SimEvent`s forwarded.
+         if let Some(runtime) = ctx
+@@ -1154,7 +1156,7 @@ fn storage_root(config: &Config) -> PathBuf {
+ /// the next render frame; during catch-up, or without client modules, it is
+ /// dropped (RFC 11: notifications are suspended while catching up).
+ pub fn collect_sim_outbox(match_state: &mut PresentationMatchMut<'_>) {
+-    if match_state
++    if !offline_agent::listening() && match_state
+         .ui_modules
+         .as_ref()
+         .is_none_or(|ui| ui.slots.is_empty())
+@@ -1165,6 +1167,9 @@ pub fn collect_sim_outbox(match_state: &mut PresentationMatchMut<'_>) {
+     let Some(outbox) = match_state.sim_runtime.take_client_outbox() else {
+         return;
+     };
++    if !catching_up {
++        offline_agent::capture_events(&outbox);
++    }
+     let Some(ui) = match_state.ui_modules.as_mut() else {
+         return;
+     };
+@@ -1187,6 +1192,9 @@ pub fn render_frame(
+         return Vec::new();
+     }
+     let home = ctx.match_state.sim_runtime.home_runtime().is_some();
++    if home && call == FrameCall::BeforeTick {
++        offline_agent::pump(ctx);
++    }
+     let Some(ui) = ctx.match_state.ui_modules.as_mut() else {
+         return Vec::new();
+     };
+diff --git a/src/app/ui_modules/offline_agent.rs b/src/app/ui_modules/offline_agent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0fd3cdd2e70a5893d3fc54c2d9f2f6235ca4590
+--- /dev/null
++++ b/src/app/ui_modules/offline_agent.rs
+@@ -0,0 +1,1058 @@
++//! Opt-in local mailbox. Only an offline player's own commands enter the normal stream.
++mod sites;
++use super::*;
++use crate::sim::ext_modules::orders::{offline_bot_ready, queue_offline_bot_order};
++use crate::sim::ext_modules::{REF_GLOBAL, REF_KIND_SHIFT, client_cell_ref, type_ref};
++use crate::sim::production::is_mo_decoy_building;
++use serde::Deserialize;
++use serde_json::{Value, json};
++use std::{cell::RefCell, fs, io::Read};
++use vera20k_wasm_ext::{Order, Status, property_id};
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Batch {
++    session: String,
++    seq: u64,
++    frame: u32,
++    orders: Vec<Action>,
++}
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Action {
++    op: String,
++    #[serde(default)]
++    units: Vec<i64>,
++    cell: Option<[u16; 2]>,
++    target: Option<i64>,
++    product: Option<String>,
++    factory: Option<i32>,
++    waypoint: Option<i32>,
++}
++
++struct Agent {
++    root: PathBuf,
++    ally: bool,
++    money_factor: u8,
++    share_sight: bool,
++    session: String,
++    local: LocalState,
++    seq: u64,
++    last: Option<u32>,
++    catalog: Vec<Value>,
++    survey: Value,
++    road_memory: Vec<Option<(i16, u8)>>,
++    detailed_survey: bool,
++    ack: Value,
++    observed: Option<i64>,
++    inbox: Vec<[u8; 120]>,
++    events: std::collections::VecDeque<Value>,
++    serial: u64,
++    notices: std::collections::VecDeque<Value>,
++    notice_serial: u64,
++    pending: Vec<(Option<usize>, Order)>,
++    wall_checks: Vec<(u32, i32, [u16; 2])>,
++    site_cache: std::collections::BTreeMap<i64, Vec<[u16; 2]>>,
++}
++
++thread_local! {
++    static AGENT: RefCell<Option<Agent>> = RefCell::new(Agent::open());
++}
++
++fn get(v: &ClientView<'_>, id: i64, key: &str) -> Option<i64> {
++    let (n, s) = reads::get(v, id, property_id(key)?).ok()?;
++    (s == Status::Ok).then_some(n)
++}
++
++fn name(v: &ClientView<'_>, t: i64) -> Option<String> {
++    if t == 0 {
++        return None;
++    }
++    let (name, s) = reads::name_of(v, 0, t as i32).ok()?;
++    (s == Status::Ok).then_some(name)
++}
++
++// Ask the player placement predicate with this vehicle lifted. A positive
++// preview is not a guarantee: occupation can change before the order runs.
++fn deployment(v: &ClientView<'_>, id: u64, x: u16, y: u16, preview: bool) -> Option<Value> {
++    use crate::sim::build_site::{LiftedUnit, can_place_building_at};
++    let sim = &v.runtime.simulation;
++    let rules = &v.runtime.resources.rules;
++    let entity = sim.entities().get(id)?;
++    let ty = sim.interner().object_type(entity.type_ref(), rules)?;
++    if entity.bunker.link().installed_in().is_some() {
++        let allowed = sim.can_deploy_slash_unload(id, rules) && !entity.berserk().is_active();
++        return Some(json!({"allowed":allowed,"bunker":true}));
++    }
++    if !(ty.deployer || ty.is_simple_deployer || ty.deploy_fire || ty.deploys_into.is_some()) {
++        return None;
++    }
++    let allowed = sim.can_deploy_slash_unload(id, rules) && !entity.berserk().is_active();
++    let Some(yard) = crate::sim::world::deploys_into(sim.interner(), entity, rules) else {
++        return Some(json!({"allowed":allowed,"toggle":ty.deployer}));
++    };
++    let lift = LiftedUnit::of(sim, id);
++    let (w, h) = yard.foundation.dimensions();
++    let offset = u16::from(w > 2 || h > 2);
++    let can_place = |a: u16, b: u16| {
++        let (Some(l), Some(t)) = (a.checked_sub(offset), b.checked_sub(offset)) else {
++            return false;
++        };
++        if (a, b) != (x, y)
++            && !(l..l.saturating_add(w)).all(|i| {
++                (t..t.saturating_add(h))
++                    .all(|j| {
++                        let cell = client_cell_ref(i, j);
++                        get(v, cell, "Revealed") == Some(1) && get(v, cell, "Obstructed") == Some(0)
++                    })
++            })
++        {
++            return false;
++        }
++        can_place_building_at(
++            sim.playfield_bounds(),
++            sim.object_placement_scope_depth(),
++            sim.occupancy(),
++            sim.raw_cell_occupation(),
++            sim.entities(),
++            sim.interner(),
++            sim.terrain_objects(),
++            sim.session(),
++            sim.debug_tools(),
++            sim.houses(),
++            sim.resolved_terrain(),
++            sim.overlay_grid(),
++            rules,
++            Some(rules.overlay_registry()),
++            yard,
++            (l as i16, t as i16),
++            None,
++            None,
++            Some(&lift),
++        )
++    };
++    let here = can_place(x, y);
++    let mut sites = Vec::<[u16; 2]>::new();
++    if preview && yard.construction_yard && !here {
++        // Sample the full nearby perimeter, including off-axis clearings.
++        // Obstructed/placement are evaluated only on explored foundations.
++        'search: for r in 1..=10i16 {
++            for n in -r..r {
++                for (dx, dy) in [(n, -r), (r, n), (-n, r), (-r, -n)] {
++                    let (Some(a), Some(b)) = (x.checked_add_signed(dx), y.checked_add_signed(dy))
++                    else {
++                        continue;
++                    };
++                    if a < 512 && b < 512 && can_place(a, b) {
++                        sites.push([a, b]);
++                        if sites.len() >= 4 {
++                            break 'search;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    Some(json!({"into":yard.id,"yard":yard.construction_yard,"allowed":allowed && here,"site_ok":here,"sites":sites}))
++}
++
++impl Action {
++    fn order(&self, v: &ClientView<'_>) -> Result<Order, &'static str> {
++        let kind = match self.op.as_str() {
++            "move" => 0,
++            "move_to_object" => 1,
++            "stop" => 2,
++            "attack" | "heal" => 3,
++            "attack_move" => 4,
++            "guard" => 5,
++            "deploy" => 6,
++            "undeploy" => 7,
++            "rally" => 8,
++            "queue" => 9,
++            "pause" => 10,
++            "cancel" => 11,
++            "place" => 12,
++            "sell" => 13,
++            "repair" => 14,
++            "unload" => 16,
++            "capture" => 17,
++            "plant_c4" => 18,
++            "superweapon" => 19,
++            "toggle_deploy" => 20,
++            "force_attack" => 21,
++            "sell_wall" => 22,
++            "scatter" => 23,
++            "set_primary" => 24,
++            "enter" => 25,
++            "harvest" => 26,
++            "take_product" => 27,
++            "plan_waypoint" => 28,
++            "plan_connect" => 29,
++            "plan_commit" => 30,
++            _ => return Err("unknown operation"),
++        };
++        let production = matches!(kind, 9..=12);
++        if self.units.len() > 64
++            || (production || matches!(kind, 19 | 22 | 27 | 30)) != self.units.is_empty()
++            || self
++                .units
++                .iter()
++                .any(|&u| u <= 0 || get(v, u, "Owner") != Some(v.viewer.house))
++        {
++            return Err("invalid units");
++        }
++        if kind == 6
++            && self.units.iter().any(|&id| {
++                let Some(cell) = get(v, id, "Cell") else {
++                    return true;
++                };
++                !deployment(v, id as u64, (cell >> 16) as u16, cell as u16, false)
++                    .is_some_and(|info| info["allowed"] == true)
++            })
++        {
++            return Err("cannot deploy here");
++        }
++        if self.op == "heal" && (self.cell.is_some() || self.target.is_none()) {
++            return Err("one patient required");
++        }
++        let target = match (self.cell, self.target) {
++            (Some([x, y]), None)
++                if x < 512
++                    && y < 512
++                    && v.runtime
++                        .simulation
++                        .resolved_terrain()
++                        .is_some_and(|g| g.cell(x, y).is_some()) =>
++            {
++                client_cell_ref(x, y)
++            }
++            (None, Some(id)) if id > 0 && reads::sees_object(v, id) => {
++                if self.op == "heal" {
++                    // A medic click uses Attack internally. The UI's cursor
++                    // requires the human PlayerPtr, which cannot own this bot.
++                    // Use the native weapon selection and armor test here,
++                    // without changing the simulation's control projection.
++                    use crate::map::resolved_terrain::NativeCellQuery;
++                    use crate::sim::combat::{TargetKind, combat_weapon};
++                    let sim = &v.runtime.simulation;
++                    let rules = &v.runtime.resources.rules;
++                    let [actor] = self.units.as_slice() else {
++                        return Err("one healer required");
++                    };
++                    if !matches!(get(v, *actor, "Category"), Some(0 | 1)) {
++                        return Err("invalid healer");
++                    }
++                    let actor = *actor as u64;
++                    let target = id as u64;
++                    if actor == target || get(v, id, "Owner") != Some(v.viewer.house)
++                        || !matches!(get(v, id, "Category"), Some(0 | 1))
++                        || !matches!((get(v, id, "Health"), get(v, id, "Strength")),
++                            (Some(h), Some(max)) if h > 0 && h < max)
++                    {
++                        return Err("invalid patient");
++                    }
++                    let entities = sim.entities();
++                    let names = sim.interner();
++                    let (slot, unit) = entities.get_in_hot_slot(actor)
++                        .filter(|_| entities.is_object_alive(actor)).ok_or("missing healer")?;
++                    let ty = names.object_type(unit.type_ref(), rules).ok_or("invalid healer type")?;
++                    let patient = entities.get_if_object_alive(target).ok_or("missing patient")?;
++                    let patient_ty = names.object_type(patient.type_ref(), rules)
++                        .ok_or("invalid patient type")?;
++                    if unit.owner() != patient.owner()
++                        || combat_weapon::weapon_damage_value(unit, ty, entities, rules, names) >= 0
++                    {
++                        return Err("not a healer");
++                    }
++                    let cells = sim.resolved_terrain().map(NativeCellQuery::isolated);
++                    let weapon = combat_weapon::select_weapon_index_against_in_query(
++                        rules, unit, ty,
++                        &combat_weapon::attacker_facts(unit, entities.mission_at(slot), ty),
++                        Some(&TargetKind::Entity(target)), entities, sim.terrain_objects(),
++                        sim.overlay_grid(), sim.session().binary_frame(), names, cells.as_ref(),
++                        Some(sim.house_alliances()),
++                    )
++                    .and_then(|index| combat_weapon::get_weapon(unit, ty, index, entities, rules, names))
++                    .ok_or("no healing weapon")?;
++                    if weapon.damage >= 0 || weapon.ambient_damage > 0
++                        || !rules.weapon_warhead(weapon).is_some_and(|warhead| {
++                            warhead.affects_allies && f64::from_bits(
++                                warhead.interaction(patient_ty.armor_id()).multiplier().bits(),
++                            ) > 0.0
++                        })
++                    {
++                        return Err("not a healing action");
++                    }
++                } else if (matches!(kind, 3 | 18) || (kind == 28 && matches!(self.waypoint, Some(3 | 18))))
++                    && get(v, id, "Owner").and_then(|h| get(v, h, "Relation")) != Some(2)
++                {
++                    return Err("not an enemy");
++                }
++                id
++            }
++            (None, None) => 0,
++            _ => return Err("invalid or invisible target"),
++        };
++        let value = if kind == 19 {
++            let Ok((id, Status::Ok)) =
++                reads::lookup(v, 7, self.product.as_deref().ok_or("missing superweapon")?)
++            else {
++                return Err("unknown superweapon");
++            };
++            type_ref(7, id as u32)
++        } else if kind == 27 {
++            i64::from(
++                self.factory
++                    .filter(|k| (2..=5).contains(k))
++                    .ok_or("invalid factory")?,
++            )
++        } else if kind == 28 {
++            i64::from(self.waypoint.ok_or("missing waypoint command")?)
++        } else if production {
++            let product = self.product.as_ref().ok_or("missing product")?;
++            let Ok((id, Status::Ok)) = reads::lookup(v, 0, product) else {
++                return Err("unknown product");
++            };
++            let ty = type_ref(0, id as u32);
++            if kind == 9
++                && (get(v, ty, "Buildable") != Some(1)
++                    || v.runtime.resources.rules.object(product).is_some_and(is_mo_decoy_building))
++            {
++                return Err("unavailable");
++            }
++            if kind == 12 {
++                let [x, y] = self.cell.ok_or("missing cell")?;
++                if !reads::client_can_place(v, id as u32, x, y) {
++                    return Err("invalid site");
++                }
++            }
++            ty
++        } else {
++            0
++        };
++        Ok(Order {
++            kind,
++            target,
++            value,
++            units: self.units.clone(),
++        })
++    }
++}
++
++impl Agent {
++    fn open() -> Option<Self> {
++        let root = PathBuf::from(std::env::var_os("VERA_MO_AI_DIR")?);
++        if !root.is_absolute() || !root.is_dir() {
++            return None;
++        }
++        let stamp = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .ok()?
++            .as_nanos();
++        Some(Self {
++            root,
++            ally: std::env::var("VERA_MO_ALLY").as_deref() == Ok("1"),
++            money_factor: std::env::var("VERA_MO_MONEY_FACTOR").ok()
++                .and_then(|s| s.parse::<u8>().ok()).filter(|v| (1..=10).contains(v)).unwrap_or(1),
++            share_sight: std::env::var("VERA_MO_SHARED_SIGHT").as_deref() == Ok("1"),
++            session: format!("{}-{stamp}", std::process::id()),
++            local: LocalState::new(),
++            seq: 0,
++            last: None,
++            catalog: Vec::new(),
++            survey: Value::Null,
++            road_memory: Vec::new(),
++            detailed_survey: std::env::var("VERA_MO_SURVEY_STEP").as_deref() == Ok("4"),
++            ack: Value::Null,
++            observed: None,
++            inbox: Vec::new(),
++            events: Default::default(),
++            serial: 0,
++            notices: Default::default(),
++            notice_serial: 0,
++            pending: Vec::new(),
++            wall_checks: Vec::new(),
++            site_cache: Default::default(),
++        })
++    }
++
++    fn receive(&mut self, v: &ClientView<'_>, frame: u32, effects: &mut LocalEffects) -> Value {
++        let path = self.root.join("orders.json");
++        let taken = self.root.join("received.json");
++        if fs::rename(path, &taken).is_err() {
++            return self.ack.clone();
++        }
++        let mut bytes = Vec::new();
++        let Ok(n) = fs::File::open(taken).and_then(|f| f.take(65537).read_to_end(&mut bytes))
++        else {
++            return json!({"error":"read"});
++        };
++        let Ok(b) = serde_json::from_slice::<Batch>(&bytes) else {
++            return json!({"error":"format"});
++        };
++        if n > 65536
++            || b.orders.len() > 32
++            || b.seq <= self.seq
++            || b.session != self.session
++            || frame < b.frame
++            || frame - b.frame > 180
++        {
++            return json!({"error":"expired, duplicate or invalid batch","seq":b.seq});
++        }
++        self.seq = b.seq;
++        if v.runtime.simulation.session().input_locked() {
++            return json!({"seq":self.seq,"frame":frame,"error":"input locked"});
++        }
++        let mut statuses = Vec::new();
++        for a in b.orders {
++            let result = a.order(v);
++            if let Ok(order) = &result
++                && order.kind == 12
++                && let (Some(product), Some(cell)) = (&a.product, a.cell)
++                && let Ok((id, Status::Ok)) = reads::lookup(v, 0, product)
++                && crate::sim::ext_modules::techno_type(&v.runtime.resources.rules, id as i32)
++                    .is_some_and(|ty| ty.wall)
++            {
++                self.wall_checks.push((frame, id as i32, cell));
++            }
++            statuses.push(match result {
++                Ok(order) if self.ally => {
++                    self.pending.push((Some(statuses.len()), order));
++                    "pending".into()
++                }
++                Ok(order) => match self
++                    .local
++                    .send_order(effects, v, Source::Player, true, &order)
++                {
++                    Ok(status) => format!("{status:?}"),
++                    Err(_) => "invalid".to_string(),
++                },
++                Err(why) => why.to_string(),
++            });
++        }
++        json!({"seq":self.seq,"frame":frame,"statuses":statuses})
++    }
++
++    fn step(
++        &mut self,
++        v: &ClientView<'_>,
++        human: &ClientView<'_>,
++        effects: &mut LocalEffects,
++    ) -> Option<Value> {
++        let sim = &v.runtime.simulation;
++        let frame = sim.session().binary_frame();
++        if let Some(last) = self.last {
++            if frame < last {
++                if let Some(next) = Self::open() {
++                    *self = next
++                }
++            } else if frame - last < 8 {
++                return None;
++            }
++        }
++        let seat_changed = self.observed != Some(v.viewer.house);
++        if seat_changed {
++            self.road_memory.clear();
++            self.survey = Value::Null;
++        }
++        let refresh = seat_changed || self.last.is_none_or(|last| last / 48 != frame / 48);
++        self.last = Some(frame);
++        self.ack = self.receive(v, frame, effects);
++        let me = v.viewer.house;
++        let house = |k: &str| get(v, me, k);
++        let rules = &v.runtime.resources.rules;
++        let player = reads::client_house_id(v);
++        let mut buildings = Vec::new();
++        let mut yards = Vec::new();
++        let mut objects = Vec::new();
++        for (i, _) in sim.entities().iter_sorted() {
++            let id = i as i64;
++            // In offline co-op, share only what the local player can report.
++            // The ally still has to acquire its own lock to attack an object.
++            let shared = !reads::sees_object(v, id);
++            if shared && !(self.ally && self.share_sight && reads::sees_object(human, id)) {
++                continue;
++            }
++            let observer = if shared { human } else { v };
++            let p = |k: &str| get(observer, id, k);
++            if p("OnMap") == Some(0) {
++                continue;
++            }
++            let Some(owner) = p("Owner") else { continue };
++            let Some(cell) = p("Cell") else { continue };
++            let x = (cell >> 16) as u16;
++            let y = cell as u16;
++            let cat = p("Category");
++            let rel = get(v, owner, "Relation");
++            if shared && (rel != Some(2) || get(human, owner, "Relation") != Some(2)) {
++                continue;
++            }
++            let mut obj = json!({"id":id,"type":p("Type").and_then(|t|name(observer,t)),
++                "kind":cat,"side":rel,"cell":[x,y],"hp":p("Health"),"max":p("Strength")});
++            // Distinguish opponents using only the owner already returned to
++            // this observer. Never enumerate unseen houses or read their funds.
++            if self.ally
++                && let Ok(Some(crate::sim::ext_modules::Ref::House(index))) =
++                    crate::sim::ext_modules::decode_ref(owner)
++            {
++                obj["owner"] = json!(index);
++            }
++            if shared {
++                obj["shared"] = json!(true);
++            }
++            if self.ally && rel == Some(1) && owner != human.viewer.house {
++                obj["computer_ally"] = json!(true);
++            }
++            if owner == me {
++                if self.ally && cat == Some(1) {
++                    use crate::sim::superweapon::invulnerability::InvulnKind;
++                    let remaining = sim
++                        .entities()
++                        .get(i)
++                        .and_then(|unit| unit.invulnerability())
++                        .filter(|state| state.kind() == InvulnKind::IronCurtain)
++                        .map_or(0, |state| state.timer().remaining(frame as i32).max(0));
++                    obj["iron_curtain_frames"] = json!(remaining);
++                    if let Some(unit) = sim.entities().get(i) {
++                        let installed = unit.bunker.link().installed_in();
++                        obj["bunker_id"] = json!(installed.unwrap_or(0));
++                        obj["bunkerable"] = json!(installed.is_none()
++                            && crate::sim::docking::bunker_link::can_auto_deploy_here(
++                                sim.entities(), sim.interner(), i, rules));
++                    }
++                }
++                if cat == Some(3) {
++                    if let Some(entity) = sim.entities().get(i)
++                        && let Some(ty) = sim.interner().object_type(entity.type_ref(), rules)
++                    {
++                        let traffic = ty.weapons_factory || ty.refinery || ty.gdi_barracks()
++                            || ty.nod_barracks() || ty.yuri_barracks() || ty.exit_coord.is_some();
++                        buildings.push(((x, y), ty.foundation.dimensions(), traffic));
++                        if self.ally {
++                            // A tank bunker reserves one radio slot while the tank is approaching.
++                            // Actual admission is a reciprocal link, not a cargo or infantry slot.
++                            if ty.bunker {
++                                let occupant = entity.bunker.occupant();
++                                obj["bunker_occupant"] = json!(occupant.unwrap_or(0));
++                                obj["bunker_open"] = json!(entity.building.bunker_runtime.is_some()
++                                    && occupant.is_none()
++                                    && entity.seldom.radio_contacts.slot(0).is_none());
++                            }
++                            obj["repairing"] = json!(entity.building.repairing.is_on());
++                            obj["can_repair"] = json!(crate::sim::production::can_repair_building(
++                                sim.entities(), sim.interner(), rules, i));
++                        }
++                        if ty.construction_yard {
++                            yards.push((x, y));
++                        }
++                        let upgrades: Vec<_> = entity.building_upgrades().types().iter().flatten()
++                            .filter_map(|id| sim.interner().try_resolve(*id)).collect();
++                        if !upgrades.is_empty() {
++                            obj["upgrades"] = json!(upgrades);
++                        }
++                    }
++                }
++                for key in [
++                    "Rank",
++                    "Ammo",
++                    "Armor",
++                    "WeaponReady",
++                    "Facing",
++                    "PassengerCount",
++                    "TransportSpaceLeft",
++                    "TargetInRange",
++                    "CanFireAtTarget",
++                    "Online",
++                    "Storage",
++                    "Experience",
++                    "Speed",
++                    "Sight",
++                ] {
++                    if let Some(val) = p(key) {
++                        obj[key] = json!(val);
++                    }
++                }
++                if let Some(dest) = p("Destination")
++                    && let Ok(Some(crate::sim::ext_modules::Ref::Cell { x, y })) =
++                        crate::sim::ext_modules::decode_ref(dest)
++                {
++                    obj["destination"] = json!([x, y]);
++                }
++                if self.ally {
++                    if matches!(cat, Some(0 | 1)) {
++                        obj["deployment"] = deployment(v, i, x, y, true).unwrap_or(Value::Null);
++                        if let Some(actor) = sim.entities().get(i)
++                            && let Some(ty) = sim.interner().object_type(actor.type_ref(), rules)
++                            && crate::sim::combat::combat_weapon::weapon_damage_value(
++                                actor, ty, sim.entities(), rules, sim.interner(),
++                            ) < 0
++                        {
++                            obj["can_heal"] = json!(true);
++                        }
++                    }
++                    if cat == Some(3) {
++                        obj["yard"] = json!(sim.entities().get(i)
++                            .and_then(|e| sim.interner().object_type(e.type_ref(), &v.runtime.resources.rules))
++                            .is_some_and(|ty| ty.construction_yard));
++                        obj["can_undeploy"] = json!(
++                            sim.entities()
++                                .get(i)
++                                .and_then(|e| sim
++                                    .interner()
++                                    .object_type(e.type_ref(), &v.runtime.resources.rules))
++                                .is_some_and(|ty| ty.undeploys_into.is_some())
++                        );
++                    }
++                }
++                obj["mission"] = json!(p("Mission"));
++                obj["moving"] = json!(p("Moving"));
++                obj["target"] = json!(p("Target").filter(|&t| reads::sees_object(v, t)));
++                obj["deployed"] = json!(p("Deployed"));
++                obj["constructing"] = json!(p("UnderConstruction"));
++            }
++            objects.push(obj);
++        }
++        if refresh {
++            self.catalog = v
++                .runtime
++                .resources
++                .rules
++                .all_objects()
++                .enumerate()
++                .filter_map(|(i, o)| {
++                    // Keep the original indices used by type_ref and Buildable.
++                    if is_mo_decoy_building(o) {
++                        return None;
++                    }
++                    let t = type_ref(0, i as u32);
++                    (get(v, t, "Buildable") == Some(1)).then(|| {
++                        json!({"type":o.id,"lane":format!("{:?}",crate::sim::production::category_for_object(o)),
++                    "cost":get(v,t,"Cost"),"speed":get(v,t,"Speed"),"sight":get(v,t,"Sight"),"kind":get(v,t,"Category")})
++                    })
++                })
++                .collect();
++        }
++        // Read the same owner's cash obligations as the production tick. An active
++        // object has a locked balance; queued types are priced only at promotion.
++        // Include every factory, even when multiple producers share a category.
++        let commitments = player.map(|owner| {
++            for item in &mut self.catalog {
++                if let Some(ty) = item["type"].as_str().and_then(|id| rules.object(id)) {
++                    item["cost"] = json!(sim.cost_of(owner, ty, rules));
++                }
++            }
++            sim.production()
++                .factories()
++                .holders_insertion_ordered()
++                .filter(|(_, f)| {
++                    f.owner() == owner && (f.object().is_some() || !f.queue().is_empty())
++                })
++                .map(|(_, f)| {
++                    let head = f.object().map(|p| sim.interner().resolve(p.type_id));
++                    let tail: Vec<_> = f.queue().iter().map(|p| {
++                        let price = sim.interner().object_type(p.type_id, rules)
++                            .map(|ty| sim.cost_of(owner, ty, rules));
++                        (sim.interner().resolve(p.type_id), price)
++                    }).collect();
++                    json!({"head":head,"balance":head.map_or(0, |_| f.balance()),"tail":tail})
++                })
++                .collect::<Vec<_>>()
++        });
++        self.wall_checks.retain(|(at, _, _)| frame.saturating_sub(*at) <= 180);
++        let placed_walls: Vec<_> = self.wall_checks.iter().filter_map(|&(_, id, [x, y])| {
++            let owner = player?;
++            let ty = crate::sim::ext_modules::techno_type(rules, id)?;
++            let registry = rules.overlay_registry();
++            let overlay = registry.id_for_name(ty.to_overlay.as_deref()?)?;
++            let grid = sim.overlay_grid()?;
++            if x >= grid.width() || y >= grid.height() || get(v, client_cell_ref(x,y), "Revealed") != Some(1) {
++                return None;
++            }
++            let actual = grid.cell(x, y);
++            (actual.overlay_id == Some(overlay) && actual.wall_owner == Some(owner))
++                .then(|| json!({"product":ty.id,"cell":[x,y]}))
++        }).collect();
++        if refresh {
++            self.site_cache.clear();
++        }
++        let mut factories = json!({});
++        for k in [
++            "Building", "Defense", "Infantry", "Vehicle", "Aircraft", "Naval",
++        ] {
++            let f = |field: &str| house(&format!("Factory.{k}.{field}")).unwrap_or(0);
++            let t = f("Type");
++            if t == 0 && f("Queued") == 0 {
++                continue;
++            }
++            // A bot seat has no sidebar to collect its finished mobile products.
++            if self.ally && f("Ready") == 1 && !sim.session().input_locked() {
++                let value = match k {
++                    "Infantry" => 2,
++                    "Vehicle" => 3,
++                    "Naval" => 4,
++                    "Aircraft" => 5,
++                    _ => 0,
++                };
++                if value != 0
++                    && !self
++                        .pending
++                        .iter()
++                        .any(|(_, o)| o.kind == 27 && o.value == value)
++                {
++                    let take = Order {
++                        kind: 27,
++                        target: 0,
++                        units: vec![],
++                        value,
++                    };
++                    self.pending.push((None, take));
++                }
++            }
++            let mut entry = json!({"type":name(v,t),"ready":f("Ready"),"queued":f("Queued"),
++                "progress":f("Progress"),"sites":[]});
++            if f("Ready") == 1 && matches!(k, "Building" | "Defense")
++                && let Some(owner) = player
++                && let Some(ty) = crate::sim::ext_modules::techno_type(rules, t as i32)
++            {
++                let legal = |x, y| reads::client_can_place(v, t as u32, x, y);
++                if let Some(host) = ty.building_upgrade().host() {
++                    entry["placement"] = json!("upgrade");
++                    entry["host_type"] = json!(host);
++                    let hosts: Vec<_> = buildings.iter().filter_map(|&((x,y),_,_)| {
++                        legal(x,y).then_some([x,y])
++                    }).collect();
++                    entry["sites"] = json!(hosts);
++                } else {
++                    entry["placement"] = json!(if ty.wall { "wall" } else { "building" });
++                    let sites = self.site_cache.entry(t).or_insert_with(|| {
++                        sites::sample_with_bases(sim.build_area_origin_cells(rules, owner, ty),
++                            &buildings, &yards, ty.foundation.dimensions(), legal)
++                    });
++                    entry["sites"] = json!(sites);
++                }
++            }
++            factories[k] = entry;
++        }
++        // Sample the client shroud. Never query occupants of an unexplored cell.
++        if (self.share_sight || self.ally)
++            && refresh
++            && let Some(grid) = sim.resolved_terrain()
++        {
++            let mut explored = Vec::new();
++            let mut unknown = Vec::new();
++            let mut terrain = Vec::new();
++            // Offline only. Bound the number of candidate cells on large maps.
++            // Retain the original sample lattice when the feature is disabled.
++            let stride = if self.detailed_survey && grid.width().max(grid.height()) <= 256 {
++                4
++            } else {
++                8
++            };
++            let start = (stride / 2) as _;
++            for x in (start..grid.width().min(512)).step_by(stride) {
++                for y in (start..grid.height().min(512)).step_by(stride) {
++                    if grid.cell(x, y).is_none() {
++                        continue;
++                    }
++                    let cell = client_cell_ref(x, y);
++                    if get(v, cell, "Revealed") == Some(1)
++                        || (self.share_sight && get(human, cell, "Revealed") == Some(1))
++                    {
++                        let field = |k| {
++                            get(v, cell, k).or_else(|| {
++                                if self.share_sight {
++                                    get(human, cell, k)
++                                } else {
++                                    None
++                                }
++                            })
++                        };
++                        terrain.push(json!([
++                            x,
++                            y,
++                            field("LandType"),
++                            field("Height"),
++                            field("Ore"),
++                            field("BridgeDeck"),
++                            field("Obstructed"),
++                            field("Passable.Foot"),
++                            field("Passable.Track"),
++                            field("Passable.Float"),
++                            field("Zone.Normal")
++                        ]));
++                        explored.push([x, y]);
++                    } else {
++                        unknown.push([x, y]);
++                    }
++                }
++            }
++            self.survey = json!({"frame":frame,"stride":stride,"terrain":terrain,"fields":["x","y","land","height","ore","bridge","blocked","foot","track","float","zone"],"explored":explored,"unknown":unknown});
++            if self.ally && let (Some(owner), Some(paths)) = (player, sim.path_grid()) {
++                // The sparse terrain samples can entirely omit a bridge or a ramp.
++                // Send the seat's explored mixed-column corridors as horizontal runs.
++                // Read terrain only after the same visibility check as Revealed.
++                use crate::rules::locomotor_type::SpeedType;
++                let bot = sim.fog().client_sight(owner);
++                let ally = reads::client_house_id(human)
++                    .filter(|_| self.share_sight)
++                    .map(|id| sim.fog().client_sight(id));
++                let bot_fog = sim.effective_fog_of_war(Some(owner));
++                let ally_fog = ally.is_some_and(|a| sim.effective_fog_of_war(Some(a.viewer())));
++                let width = usize::from(grid.width().min(512));
++                if bot_fog || ally_fog {
++                    self.road_memory.resize(width * usize::from(grid.height().min(512)), None);
++                    self.survey["fog_memory"] = json!(true);
++                }
++                let mut runs = Vec::<[i32; 5]>::new();
++                for y in 0..grid.height().min(512) {
++                    for x in 0..grid.width().min(512) {
++                        let index = usize::from(y) * width + usize::from(x);
++                        let live = bot.shows_objects_at(x, y, bot_fog, Some(grid))
++                            || ally.is_some_and(|a| a.shows_objects_at(x, y, ally_fog, Some(grid)));
++                        let (level, kind) = if live {
++                            if let Some(saved) = self.road_memory.get_mut(index) {
++                                *saved = None;
++                            }
++                            let (Some(cell), Some(path)) = (grid.cell(x, y), paths.cell(x, y)) else {
++                                continue;
++                            };
++                            let deck = path.bridge_structural && path.bridge_walkable;
++                            let ramp = path.transition && path.bridge_walkable;
++                            if !deck && !ramp {
++                                let costs = grid.land_speed_costs(i32::from(cell.land_type));
++                                if !path.ground_walkable || ![SpeedType::Foot, SpeedType::Track]
++                                    .into_iter()
++                                    .all(|t| costs.cost_for_speed_type(t).is_some_and(|c| !c.is_zero()))
++                                {
++                                    continue;
++                                }
++                            }
++                            let level = if deck { i16::from(path.bridge_deck_level as i8) } else { path.signed_level() };
++                            let kind = if deck { 2 } else if ramp || path.slope_type != 0 { 1 } else { 0 };
++                            if let Some(saved) = self.road_memory.get_mut(index) {
++                                *saved = Some((level, kind));
++                            }
++                            (level, kind)
++                        } else if let Some(Some(saved)) = self.road_memory.get(index)
++                            && (bot.shows_objects_at(x, y, false, Some(grid))
++                                || ally.is_some_and(|a| a.shows_objects_at(x, y, false, Some(grid))))
++                        {
++                            // Do not query changes to bridges or obstacles under actual fog.
++                            *saved
++                        } else {
++                            continue;
++                        };
++                        let (level, kind) = (i32::from(level), i32::from(kind));
++                        let (x, y) = (i32::from(x), i32::from(y));
++                        if let Some(row) = runs.last_mut()
++                            && row[0] == y && row[2] + 1 == x && row[3] == level && row[4] == kind
++                        {
++                            row[2] = x;
++                        } else {
++                            runs.push([y, x, x, level, kind]);
++                        }
++                    }
++                }
++                self.survey["roads"] = json!(runs);
++            }
++        }
++        let mut supers = Vec::new();
++        let query = vera20k_wasm_ext::Query {
++            scope: 8,
++            area: vera20k_wasm_ext::Area::Map,
++            type_ref: 0,
++            owner: me,
++            viewpoint: 0,
++            after: 0,
++            clauses: vec![],
++            max_scan: 16384,
++        };
++        if let Ok((page, Status::Ok)) = reads::find(v, &query, 256) {
++            for (_, id) in page.found {
++                let Some(t) = get(v, id, "Type") else {
++                    continue;
++                };
++                if let Ok((ty, Status::Ok)) = reads::name_of(v, 7, t as i32) {
++                    supers.push(json!({"type":ty,"ready":get(v,id,"Ready"),"charge":get(v,id,"ChargePercent")}));
++                }
++            }
++        }
++        self.observed = Some(me);
++        for data in self.inbox.drain(..) {
++            // ABI EventRecord::to_bytes. Never disclose the other party through fog.
++            let int = |i: usize| i32::from_le_bytes(data[i..i + 4].try_into().unwrap());
++            let number = |i: usize| i64::from_le_bytes(data[i..i + 8].try_into().unwrap());
++            let kind = match int(4) {
++                1000 => "damage",
++                1002 => "attacked",
++                1004 => "killed",
++                1011 => "birth",
++                1016 => "commanded",
++                1043 => "refused",
++                _ => continue,
++            };
++            let other = number(32);
++            let visible = (other > 0 && reads::sees_object(v, other)).then_some(other);
++            self.serial += 1;
++            self.events.push_back(json!({"seq":self.serial,"frame":int(92),"kind":kind,"unit":number(24),"other":visible,"value":number(72),"value2":number(80)}));
++            if self.events.len() > 128 {
++                self.events.pop_front();
++            }
++        }
++        let state = json!({"placed_walls":placed_walls,"events":self.events,"superweapons":supers,"survey":self.survey,"session":self.session,"frame":frame,"ack":self.ack,"seat":if self.ally {"ally"} else {"player"},"house":house("Index"),
++            "locked":sim.session().input_locked(),"timer":get(v,REF_GLOBAL<<REF_KIND_SHIFT,"MissionTimer"),
++            "money":house("Money"),"commitments":commitments,"power":[house("PowerOutput"),house("PowerDrain")],
++            "kills":house("Kills"),"losses":house("Losses"),"defeated":house("IsDefeated"),
++            "objects":objects,"buildable":self.catalog,"factories":factories});
++        Some(state)
++    }
++    fn publish(&self, state: Value) {
++        let tmp = self.root.join("state.tmp");
++        if let Err(e) = fs::write(&tmp, state.to_string())
++            .and_then(|_| fs::rename(tmp, self.root.join("state.json")))
++        {
++            log::warn!("offline agent snapshot: {e}");
++        }
++    }
++}
++
++pub(super) fn listening() -> bool {
++    AGENT.with_borrow(|slot| {
++        slot.as_ref()
++            .is_some_and(|a| a.ally && a.observed.is_some())
++    })
++}
++
++// Kept apart from combat events: a busy fight must not evict the briefing
++// before the next mailbox sample. Publication uses pump's offline seat gate.
++pub fn capture_mission_message(frame: u32, strings: &Strings, key: &str) {
++    AGENT.with_borrow_mut(|slot| {
++        let Some(a) = slot.as_mut().filter(|a| a.ally) else {
++            return;
++        };
++        if a.last.is_some_and(|last| frame < last) {
++            let Some(new) = Agent::open() else { return };
++            *a = new;
++        }
++        let text = strings.table().and_then(|csf| csf.get(key)).unwrap_or(key);
++        a.notice_serial += 1;
++        if a.notices.len() >= 64 {
++            a.notices.pop_front();
++        }
++        a.notices.push_back(json!({
++            "seq": a.notice_serial, "frame": frame,
++            "key": key.chars().take(128).collect::<String>(),
++            "text": text.chars().take(512).collect::<String>(),
++        }));
++    });
++}
++
++pub(super) fn capture_events(outbox: &ClientOutbox) {
++    AGENT.with_borrow_mut(|slot| {
++        let Some(a) = slot.as_mut().filter(|a| a.ally) else {
++            return;
++        };
++        for event in &outbox.sim_events {
++            if a.observed == Some(event.house) && a.inbox.len() < 512 {
++                a.inbox.push(event.record);
++            }
++        }
++    });
++}
++
++pub(super) fn pump(ctx: &mut UiModuleCtx<'_>) {
++    AGENT.with_borrow_mut(|slot| {
++        let Some(a) = slot else { return };
++        let m = ctx.match_state.as_view();
++        let Some(runtime) = m.sim_runtime.home_runtime() else {
++            return;
++        };
++        let s = runtime.simulation.session();
++        let player = viewer(ctx.frontend, ctx.match_state.as_view());
++        if !copilot_session_allowed(
++            m.session_mode(),
++            s.execution_topology().is_lockstep(),
++            m.live_network.is_some(),
++            m.is_watching() || m.session.local_connection_watches() || s.watcher_observes(),
++            ctx.frontend.replays_playing
++                || m.match_diagnostics.is_replay_playback()
++                || s.replay_observer(),
++            player.spectator || player.house == 0,
++        ) {
++            return;
++        }
++        let mut view = ClientView {
++            runtime,
++            viewer: player,
++            local: LocalFacts::default(),
++            source: Source::Player,
++            rules_ini: None,
++            rules_gate: None,
++        };
++        // Multi2 is a raw launch slot. Its runtime house index can differ,
++        // and other allied computers retain their own native controllers.
++        let sim = &runtime.simulation;
++        let human = view;
++        let ally = if a.ally {
++            let Some(index) = sim.ext_modules().claims().bot_house(1) else {
++                return;
++            };
++            let Some(house) = sim.houses().order().get(index).and_then(|id| sim.houses().get(id)) else {
++                return;
++            };
++            let h = crate::sim::ext_modules::house_ref(index);
++            if h == human.viewer.house
++                || house.is_human()
++                || house.multiplay_passive()
++                || get(&human, h, "Relation") != Some(1)
++            {
++                return;
++            }
++            view.viewer.house = h;
++            Some(index)
++        } else {
++            None
++        };
++        let mut effects = LocalEffects::default();
++        let Some(mut state)=a.step(&view, &human, &mut effects) else {return;};
++        if let Some(index) = ally {
++            use crate::app::match_runtime::sim_host::SimWrite;
++            state["mission_messages"] = json!(a.notices);
++            if let Some((frames, key)) = sim.session().scenario_timer_view() {
++                let text = ctx.strings.table().and_then(|csf| csf.get(key)).unwrap_or(key);
++                state["mission_timer"] = json!({
++                    "key": key, "text": text.chars().take(256).collect::<String>(),
++                    "frames": frames, "seconds": frames / 15,
++                });
++            }
++            let claims=sim.ext_modules().claims();
++            let ready=offline_bot_ready(sim,index);
++            state["bot"]=json!({"slot":claims.bot_seat(index).map(|s|s+1),"domains":claims.mask(index),
++                "active":ready,"player_economy":sim.session().rule_policy().bot_seat_player_economy(),
++                "human_house":get(&human,player.house,"Index")});
++            let start_income = ready && a.money_factor > 1;
++            if start_income || !a.pending.is_empty() {
++                let mut live=ctx.match_state.sim_runtime.write_sim(SimWrite::Command);
++                if start_income && let Some(rt) = live.as_mut()
++                    && let Some(cash) = rt.simulation.start_offline_bot_income(index, a.money_factor)
++                {
++                    state["money"] = json!(cash);
++                    state["bot"]["starting_factor"] = json!(a.money_factor);
++                    a.money_factor = 1;
++                }
++                for (position, order) in a.pending.drain(..) {
++                    let status=if let Some(rt)=live.as_mut() {
++                        queue_offline_bot_order(&mut rt.simulation,&rt.resources.rules,index,&order)
++                    } else { Status::Refused };
++                    if let Some(pos)=position {
++                        a.ack["statuses"][pos]=json!(format!("{status:?}"));
++                    }
++                }
++                state["ack"]=a.ack.clone();
++            }
++        } else {
++            apply_effects(ctx, effects)
++        }
++        a.publish(state);
++    });
++}
+diff --git a/src/app/ui_modules/offline_agent/sites.rs b/src/app/ui_modules/offline_agent/sites.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..29642a992cedcb050da3b3868cba10f08eb3c14a
+--- /dev/null
++++ b/src/app/ui_modules/offline_agent/sites.rs
+@@ -0,0 +1,264 @@
++//! Spread a bounded preview across the whole available build area.
++type Cell = (u16, u16);
++pub(crate) type Footprint = (Cell, (u16, u16), bool);
++
++// Build radius can be shared with allies. Their outer perimeter must not consume
++// the preview before the bot's own yards get a single placement candidate.
++fn screen_sector(dx: i32, dy: i32) -> usize {
++    let (x, y) = (2 * (dx - dy), dx + dy);
++    if y.abs() * 1000 <= x.abs() * 414 {
++        return if x >= 0 { 0 } else { 4 };
++    }
++    if x.abs() * 1000 <= y.abs() * 414 {
++        return if y >= 0 { 2 } else { 6 };
++    }
++    match (x > 0, y > 0) {
++        (true, true) => 1,
++        (false, true) => 3,
++        (false, false) => 5,
++        (true, false) => 7,
++    }
++}
++
++pub(crate) fn sample_with_bases(
++    origins: Vec<Cell>,
++    buildings: &[Footprint],
++    yards: &[Cell],
++    size: Cell,
++    mut legal: impl FnMut(u16, u16) -> bool,
++) -> Vec<[u16; 2]> {
++    // Keep the global preview for expansions and constrained maps. The
++    // additional round-robin queries are bounded per refresh, not per yard.
++    let mut groups = vec![Vec::new(); yards.len().min(4) * 8];
++    for &(x, y) in &origins {
++        for (i, &(a, b)) in yards.iter().take(4).enumerate() {
++            let (dx, dy) = (i32::from(x) - i32::from(a), i32::from(y) - i32::from(b));
++            if dx.abs().max(dy.abs()) > 24 {
++                continue;
++            }
++            let d = dx * dx + dy * dy;
++            let sector = screen_sector(dx, dy);
++            let mut risk = 0;
++            for &((bx, by), (w, h), busy) in buildings {
++                let gap = |p: u16, n: u16, q: u16, m: u16| {
++                    (i32::from(p) - i32::from(q) - i32::from(m))
++                        .max(i32::from(q) - i32::from(p) - i32::from(n))
++                };
++                let clear = gap(x, size.0, bx, w).max(gap(y, size.1, by, h));
++                risk = risk.max(if clear < 0 {
++                    3
++                } else if busy && clear < 2 {
++                    2
++                } else if clear < 1 {
++                    1
++                } else {
++                    0
++                });
++            }
++            // Alternate inner and outer bands within each compass direction.
++            let band = if d <= 49 {
++                0
++            } else if d <= 144 {
++                1
++            } else {
++                2
++            };
++            groups[i * 8 + sector].push((risk, band, d, x, y));
++        }
++    }
++    let mut out = sample(origins, buildings, size, &mut legal);
++    if out.is_empty() || groups.is_empty() {
++        return out;
++    }
++    let mut visited: std::collections::BTreeSet<_> = out.iter().copied().collect();
++    let mut buckets = Vec::new();
++    for mut group in groups {
++        group.sort_unstable_by_key(|&(risk, band, d, x, y)| {
++            (risk, (d - [25, 81, 196][band]).abs(), x, y)
++        });
++        let mut ranks = [0; 3];
++        let mut ordered = Vec::new();
++        for (risk, band, _, x, y) in group {
++            ordered.push((risk, ranks[band], band, [x, y]));
++            ranks[band] += 1;
++        }
++        ordered.sort_unstable();
++        buckets.push(ordered.into_iter());
++    }
++    let mut checks = 0;
++    // A sector may have a long strip of blocked tiles. Reserve its first
++    // success even when other sectors have already filled the preview.
++    let mut hits = vec![0; buckets.len()];
++    let mut found = Vec::new();
++    'scan: loop {
++        let mut more = false;
++        for (i, bucket) in buckets.iter_mut().enumerate() {
++            if found.len() >= 40 && hits[i] != 0 {
++                continue;
++            }
++            for (_, _, _, site) in bucket.by_ref() {
++                if !visited.insert(site) {
++                    continue;
++                }
++                more = true;
++                checks += 1;
++                if legal(site[0], site[1]) {
++                    found.push((hits[i], i, site));
++                    hits[i] += 1;
++                }
++                if checks == 256 {
++                    break 'scan;
++                }
++                break;
++            }
++        }
++        if !more {
++            break;
++        }
++    }
++    found.sort_unstable();
++    out.extend(found.into_iter().take(40).map(|(_, _, site)| site));
++    out
++}
++
++pub(crate) fn sample(
++    origins: Vec<Cell>,
++    buildings: &[Footprint],
++    size: Cell,
++    mut legal: impl FnMut(u16, u16) -> bool,
++) -> Vec<[u16; 2]> {
++    let mut out = Vec::new();
++    if origins.is_empty() {
++        return out;
++    }
++    let center = |(x, y): Cell, (w, h): Cell| {
++        (
++            2 * i32::from(x) + i32::from(w),
++            2 * i32::from(y) + i32::from(h),
++        )
++    };
++    let (sx, sy) = origins.iter().fold((0i64, 0i64), |(a, b), &p| {
++        let (x, y) = center(p, size);
++        (a + i64::from(x), b + i64::from(y))
++    });
++    let n = origins.len() as i64;
++    let mut buckets: [Vec<_>; 8] = std::array::from_fn(|_| Vec::new());
++    for p in origins {
++        let (x, y) = center(p, size);
++        let (dx, dy) = (x - (sx / n) as i32, y - (sy / n) as i32);
++        let sector =
++            usize::from(dx < 0) * 4 + usize::from(dy < 0) * 2 + usize::from(dx.abs() < dy.abs());
++        // Prefer a two-cell apron for factories and refineries, one elsewhere.
++        // Keep tight fits as a fallback on cramped maps.
++        let mut risk = 0;
++        for &(pos, dim, busy) in buildings {
++            let (a, b) = center(pos, dim);
++            let gap = ((x - a).abs() - i32::from(dim.0) - i32::from(size.0))
++                .max((y - b).abs() - i32::from(dim.1) - i32::from(size.1));
++            risk = risk.max(if gap < 0 {
++                3
++            } else if busy && gap < 4 {
++                2
++            } else if gap < 2 {
++                1
++            } else {
++                0
++            });
++        }
++        let distance = i64::from(dx).pow(2) + i64::from(dy).pow(2);
++        buckets[sector].push((risk, -distance, p));
++    }
++    for bucket in &mut buckets {
++        bucket.sort_unstable();
++    }
++    let mut checked = 0;
++    for limit in 0..=3 {
++        let mut index = [0; 8];
++        loop {
++            let mut more = false;
++            for (i, bucket) in buckets.iter().enumerate() {
++                while let Some(&(risk, _, (x, y))) = bucket.get(index[i]) {
++                    index[i] += 1;
++                    if risk != limit {
++                        continue;
++                    }
++                    if !out.is_empty() && checked >= 192 {
++                        return out;
++                    }
++                    checked += 1;
++                    if legal(x, y) {
++                        out.push([x, y]);
++                        if out.len() == 16 {
++                            return out;
++                        }
++                        more = true;
++                        break;
++                    }
++                }
++            }
++            if !more {
++                break;
++            }
++        }
++    }
++    out
++}
++
++#[cfg(all(test, tests_app_presentation_chrome))]
++mod tests {
++    use super::*;
++    #[test]
++    fn allied_perimeter_does_not_hide_local_slots() {
++        let mut origins: Vec<_> = (0..400).map(|n| (160 + n % 20, 40 + n / 20)).collect();
++        for x in 91..=111 {
++            for y in 62..=82 {
++                origins.push((x, y));
++            }
++        }
++        let sites = sample_with_bases(origins, &[], &[(101, 72)], (1, 1), |x, _| x != 104);
++        let mut covered = [false; 8];
++        for [x, y] in sites.iter().copied() {
++            assert_ne!(x, 104);
++            if x < 150 {
++                covered[screen_sector(i32::from(x) - 101, i32::from(y) - 72)] = true;
++            }
++        }
++        assert!(covered.into_iter().all(|seen| seen));
++        assert!(sites.iter().any(|p| p[0] >= 160));
++        assert!(sites.len() <= 56);
++        assert_eq!(
++            sites
++                .iter()
++                .collect::<std::collections::BTreeSet<_>>()
++                .len(),
++            sites.len()
++        );
++    }
++    #[test]
++    fn offers_both_ends_of_large_bases() {
++        let origins = (0..80).map(|x| (x, 5)).collect();
++        let sites = sample(origins, &[], (2, 2), |_, _| true);
++        assert_eq!(sites.len(), 16);
++        assert!(sites.contains(&[0, 5]) && sites.contains(&[79, 5]));
++    }
++    #[test]
++    fn prefers_clear_access_but_allows_tight_maps() {
++        let buildings = [((5, 5), (3, 3), true)];
++        let sites = sample(
++            vec![(3, 5), (9, 5), (10, 5), (20, 5)],
++            &buildings,
++            (2, 2),
++            |x, _| x != 20,
++        );
++        assert_eq!(sites[0], [10, 5]);
++        assert!(sites.contains(&[3, 5]));
++        assert!(!sites.contains(&[20, 5]));
++    }
++    #[test]
++    fn finds_a_single_valid_remote_origin() {
++        let sites = sample((0..500).map(|x| (x, 0)).collect(), &[], (1, 1), |x, _| {
++            x == 250
++        });
++        assert_eq!(sites, [[250, 0]]);
++    }
++}
+diff --git a/src/audio/sfx.rs b/src/audio/sfx.rs
+index 56441a416eb449f563c38cfa1882ac12ee2c60a8..22933344cdd64677bf493894195475876bb97728 100644
+--- a/src/audio/sfx.rs
++++ b/src/audio/sfx.rs
+@@ -1458,7 +1458,19 @@ impl SfxPlayer {
+             .map_err(|e| log::error!("Failed to initialize SFX audio: {}", e))
+             .ok()?;
+ 
+-        Some(Self {
++        Some(Self::from_output(
++            device,
++            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
++            health,
++        ))
++    }
++
++    fn from_output(
++        device: SfxOutput,
++        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
++        health: crate::audio::output_health::OutputHealth,
++    ) -> Self {
++        Self {
+             _device: device,
+             #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+             health,
+@@ -1492,7 +1504,7 @@ impl SfxPlayer {
+             voc_enabled: true,
+             chrono_screen_active: false,
+             game_pause_suspends_sounds: false,
+-        })
++        }
+     }
+ 
+     fn output_scales(&self) -> SfxOutputScales {
+diff --git a/src/audio/sfx/tests.rs b/src/audio/sfx/tests.rs
+index bdd74fcacbb15045b8966e12120d7084272de89a..d1538b57da98030160fc2bccdb5517093efc98b9 100644
+--- a/src/audio/sfx/tests.rs
++++ b/src/audio/sfx/tests.rs
+@@ -5,6 +5,163 @@
+ 
+ use super::*;
+ 
++#[test]
++fn mo_kirov_motor_respects_mod_priority_and_volume() {
++    let ini = crate::rules::ini_parser::IniFile::from_str(
++        "[SoundList]\n0=KirovMoveLoop\n1=Gun\n2=KirovMove\n\
++         [KirovMoveLoop]\nSounds=vkirlo1 vkirlo2a vkirlo2b vkirlo2c vkirlo3\n\
++         Control=loop random all decay attack\nPriority=low\nVolume=45\n\
++         [Gun]\nSounds=gun\nPriority=normal\n\
++         [KirovMove]\nSounds=voice\nPriority=low\nVolume=45\n",
++    );
++    let registry = SoundRegistry::from_ini(&ini);
++    let motor = registry.get("KirovMoveLoop").unwrap();
++    let original = EntryFacts::from(motor);
++    assert_eq!(original.priority, 1);
++    assert_eq!(original.entry_volume_linear, 45 * VOLUME_SCALE / 100);
++    assert_eq!(entry_facts("KirovMove", &registry).priority, 1);
++    let mut muted = motor.clone();
++    muted.volume_linear = 0;
++    assert_eq!(EntryFacts::from(&muted).entry_volume_linear, 0);
++    let mut custom = motor.clone();
++    custom.priority = 3;
++    let custom = EntryFacts::from(&custom);
++    assert_eq!(custom.priority, 3);
++    for (background, facts, audible) in
++        [(2, original, false), (2, custom, true), (4, custom, false)]
++    {
++        let mut pool = SoundArbiter::new(0);
++        let mut playback = arbiter::TestPlayback::default();
++        let gun = EntryFacts {
++            priority: background,
++            ..entry_facts("Gun", &registry)
++        };
++        for i in 0..arbiter::MAX_CHANNELS {
++            pool.submit(
++                &PlayRequest {
++                    key: format!("GUN{i}"),
++                    facts: gun,
++                    volume_linear: VOLUME_SCALE,
++                    pan: PAN_CENTRE,
++                },
++                0,
++            )
++            .unwrap();
++        }
++        pool.update_tick(100, &mut playback);
++        assert_eq!(pool.busy_channel_count(), arbiter::MAX_CHANNELS);
++        let id = pool
++            .submit(
++                &PlayRequest {
++                    key: registry_key(&motor.id),
++                    facts,
++                    volume_linear: facts.entry_volume_linear,
++                    pan: PAN_CENTRE,
++                },
++                110,
++            )
++            .unwrap();
++        let token = pool.event_token(id).unwrap();
++        pool.update_tick(150, &mut playback);
++        assert_eq!(
++            pool.token_has_channel(token),
++            audible,
++            "{background} vs {facts:?}"
++        );
++    }
++}
++
++/// Opt in with VERA_MO_TEST_ROOT pointing at the independent installation.
++/// Pull the mix locally without opening the user's audio device.
++#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
++#[test]
++#[ignore = "requires the local Mental Omega data files"]
++fn mo_kirov_real_flight_audio() {
++    use crate::assets::{
++        asset_manager::{MediaArchiveMode, mod_resources},
++        mod_definition::ModDefinition,
++    };
++    use crate::audio::output_health::{OutputHealth, parse_choice};
++    use crate::util::mod_package::ModFolder;
++    let root = std::path::PathBuf::from(std::env::var_os("VERA_MO_TEST_ROOT").unwrap());
++    let folder = ModFolder::open(&root.join("Vera/Mods/MO336"), None).unwrap();
++    let config = mod_resources(
++        &folder,
++        &ModDefinition::read(&folder).unwrap(),
++        &Default::default(),
++    )
++    .unwrap();
++    let assets = AssetManager::with_mod_and_ares(
++        &root.join("Client"),
++        Some(&folder),
++        MediaArchiveMode::STOCK_DIGITAL,
++        config.effective_ares(Default::default()).unwrap(),
++        &config.archives,
++    )
++    .unwrap()
++    .with_resource_config(&config)
++    .unwrap();
++    assets.open_for_play();
++    let loaded = assets.load_audio_index().unwrap().unwrap();
++    let index = Some(&loaded.index);
++    let defs = crate::rules::audio_sources::AudioDefinitions::select_admitting(&assets, index);
++    let registry = defs.sounds();
++    let motor = registry.get("KirovMoveLoop").unwrap();
++    eprintln!("Motor: {motor:?}");
++    assert!(motor.samples_resolved);
++    assert_eq!(motor.sounds.len(), 5);
++    assert_eq!(EntryFacts::from(motor).priority, 1);
++    assert_eq!(motor.volume, 45);
++    assert_eq!(
++        EntryFacts::from(motor).entry_volume_linear,
++        motor.volume_linear
++    );
++    let channels = NonZero::new(2u16).unwrap();
++    let rate = NonZero::new(44100u32).unwrap();
++    let (mixer, mut source) = rodio::mixer::mixer(channels, rate);
++    mixer.add(rodio::source::Zero::new(channels, rate));
++    let (health, _) = OutputHealth::for_choice(parse_choice(""));
++    let mut player = SfxPlayer::from_output(SfxOutput::Offline(mixer), health);
++    let mut service = TestAudioService::default();
++    let owner = 7u64;
++    player.bind_inaudible_animation_sound(owner, &motor.id, registry);
++    // Give the motor time to finish the current body clip and its decay.
++    let mut peaks = [0.0_f32; 12];
++    for tick in 0..peaks.len() * 20 {
++        match tick {
++            0..20 | 100..140 => {
++                player.update_looping_sound(owner, None, registry);
++            }
++            20..100 | 140..160 => {
++                player.update_looping_sound(owner, Some(SpatialGain::CENTRED_FULL), registry);
++            }
++            160 => player.release_animation_sound(owner),
++            _ => {}
++        }
++        service.pump(
++            &mut player,
++            tick as u64 * 50,
++            registry,
++            defs.eva(),
++            &assets,
++            index,
++        );
++        let peak = source
++            .by_ref()
++            .take(4410)
++            .map(f32::abs)
++            .fold(0.0_f32, f32::max);
++        peaks[tick / 20] = peaks[tick / 20].max(peak);
++    }
++    eprintln!("Kirov PCM peaks per second: {peaks:?}");
++    assert_eq!(peaks[0], 0.0);
++    assert!(peaks[1..5].iter().all(|&peak| peak > 0.001));
++    assert_eq!(peaks[6], 0.0);
++    assert!(peaks[7] > 0.001);
++    assert_eq!(peaks[11], 0.0);
++    assert_eq!(player.arbiter.busy_channel_count(), 0);
++}
++
+ /// Drive the production clock/service owners without app/window setup.
+ /// This supplies neither sample choices nor independent RNG logic.
+ struct TestAudioService {
+diff --git a/src/bin/coop-start.rs b/src/bin/coop-start.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d806a454e3ea829148ddc808acc6311c2f594d4e
+--- /dev/null
++++ b/src/bin/coop-start.rs
+@@ -0,0 +1,124 @@
++//! Offline regression probe for staged MO co-op launches. No renderer or player inputs.
++use anyhow::{Context, Result};
++use serde_json::json;
++use std::path::Path;
++use vera20k_app_services::app::frontend::spawn_ini::{SpawnGame, SpawnRequest};
++use vera20k_core::{
++    GameAssetManager,
++    assets::{
++        asset_manager::{MediaArchiveMode, mod_resources},
++        mod_definition::ModDefinition,
++    },
++    headless_scenario::{SIM_TICK_MS, SelectedScenario, load_selected},
++    sim::{
++        scenario_bootstrap::MatchLaunchDescriptor,
++        world::{FrameEffects, TickLane},
++    },
++    skirmish_modes::skirmish_modes_from_assets,
++    util::mod_package::ModFolder,
++};
++
++fn main() -> Result<()> {
++    std::thread::Builder::new()
++        .stack_size(vera20k_core::util::GAME_STACK_BYTES)
++        .spawn(run)?
++        .join()
++        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++}
++
++fn run() -> Result<()> {
++    let args: Vec<_> = std::env::args().collect();
++    let [_, retail, folder, launch, frames] = args.as_slice() else {
++        anyhow::bail!("usage: coop-start RETAIL MOD spawn.ini FRAMES");
++    };
++    let frames: u32 = frames.parse()?;
++    let path = Path::new(launch);
++    vera20k_core::bot_files::set_bots_dir(Some(
++        path.parent().context("missing match folder")?.join("Bots"),
++    ));
++    let req = SpawnRequest::read(path)?;
++    let retail = Path::new(retail);
++    let folder = ModFolder::open(Path::new(folder), None)?;
++    let cfg = mod_resources(
++        &folder,
++        &ModDefinition::read(&folder).map_err(anyhow::Error::msg)?,
++        &Default::default(),
++    )
++    .map_err(anyhow::Error::msg)?;
++    let mut assets = GameAssetManager::with_mod_and_ares(
++        retail,
++        Some(&folder),
++        MediaArchiveMode::STOCK_DIGITAL,
++        cfg.effective_ares(req.ares_setting.unwrap_or_default())
++            .map_err(anyhow::Error::msg)?,
++        &cfg.archives,
++    )?
++    .with_resource_config(&cfg)?;
++    assets.set_phobos_setting(
++        cfg.effective_phobos(req.phobos_setting.unwrap_or_default())
++            .map_err(anyhow::Error::msg)?,
++    );
++    assets.set_kratos_setting(
++        cfg.effective_kratos(Default::default())
++            .map_err(anyhow::Error::msg)?,
++    );
++    assets.open_for_play();
++    let request = req.admit_loaded_modes(&skirmish_modes_from_assets(&assets)?)?;
++    let SpawnGame::Skirmish(session) = request.game else {
++        anyhow::bail!("offline skirmish required")
++    };
++    let map = session.selected_map_file.clone().context("missing map")?;
++    let descriptor = MatchLaunchDescriptor::from_resolved(*session).map_err(anyhow::Error::msg)?;
++    let mut scene = load_selected(
++        retail,
++        &map,
++        request.seed.unwrap_or(1),
++        &mut assets,
++        SelectedScenario::Battle(&descriptor),
++    )
++    .map_err(anyhow::Error::msg)?;
++    let mut last = Vec::new();
++    for step in 0..=frames {
++        let sim = scene.sim();
++        let mut yards = Vec::new();
++        for (id, entity) in sim.entities().iter_sorted() {
++            let name = sim.interner().resolve(entity.type_ref());
++            if matches!(
++                name,
++                "PCV"
++                    | "AMCV"
++                    | "SMCV"
++                    | "FMCV"
++                    | "GACNST"
++                    | "NACNST"
++                    | "YACNST"
++                    | "FACNST"
++                    | "DMCV"
++            ) {
++                let hot = sim.entities().hot_of(id).unwrap();
++                if hot.is_alive() && !hot.status().in_limbo() {
++                    yards.push((
++                        sim.interner().resolve(entity.owner()).to_owned(),
++                        name.to_owned(),
++                        id,
++                    ));
++                }
++            }
++        }
++        let over = sim.session().outcome_request();
++        if step == 0 || yards != last || step == frames || over.is_some() {
++            println!("{}", json!({"frame":step,"objects":yards,"outcome":over}));
++            last = yards;
++        }
++        if step == frames || over.is_some() {
++            break;
++        }
++        scene.runtime.advance_frame(
++            &[],
++            SIM_TICK_MS,
++            TickLane::Ordinary,
++            &mut FrameEffects::default(),
++        )?;
++    }
++    Ok(())
++}
+diff --git a/src/bin/terrain-runs.rs b/src/bin/terrain-runs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ce3df3288919d1b848f37c0766d05520f30f544
+--- /dev/null
++++ b/src/bin/terrain-runs.rs
+@@ -0,0 +1,273 @@
++//! Test-only static terrain export and native route probes for offline fixtures.
++//! No player view filtering. Do not provide this file to a running game.
++//! Optional arguments: a ground unit type and two or more x,y checkpoints.
++//! Uses the unit's real Can_Enter_Cell and the engine's zoned A* on the
++//! starting map. No ticks, steering, group traffic or battle replay.
++use anyhow::{Context, Result};
++use std::path::Path;
++use vera20k_core::{
++    GameAssetManager,
++    assets::asset_manager::AssetManager,
++    assets::{
++        asset_manager::{MediaArchiveMode, mod_resources},
++        mod_definition::ModDefinition,
++    },
++    headless_scenario::{HeadlessScenario, SelectedScenario, battle_session, load_selected},
++    map::resolved_terrain::ResolvedTerrainGrid,
++    rules::locomotor_type::SpeedType,
++    sim::movement::{infantry_entry::InfantryEntryArgs, locomotor::MovementLayer},
++    sim::pathfinding::{
++        SearchEntryCandidate, SearchEntryQuery, SearchFootEntry,
++        zone_search::find_layered_path_zoned_marker_detailed_with,
++    },
++    sim::scenario_bootstrap::MatchLaunchDescriptor,
++    sim::world::FootEntryReceiver,
++    skirmish_launch::{AiDifficulty, LaunchCountry, SkirmishLaunchMode},
++    util::mod_package::ModFolder,
++};
++use vera20k_map::skirmish_modes::{BATTLE_MODE_ID, MpModeClass, skirmish_modes_from_assets};
++
++fn battle_launch(assets: &AssetManager, map: &str) -> Result<MatchLaunchDescriptor> {
++    let modes = skirmish_modes_from_assets(assets)?;
++    let battle = modes
++        .iter()
++        .filter(|mode| mode.class == MpModeClass::Battle)
++        .min_by_key(|mode| mode.id != BATTLE_MODE_ID)
++        .with_context(|| format!("no Battle mode in {}", assets.ini_roots().modes()))?;
++    let mut session = battle_session(map, &[(LaunchCountry::Russia, AiDifficulty::Normal)]);
++    session.mode = SkirmishLaunchMode::from_game_mode(battle);
++    MatchLaunchDescriptor::from_resolved(session).map_err(anyhow::Error::msg)
++}
++
++fn main() -> Result<()> {
++    // Standalone tools don't inherit the game's larger Windows stack.
++    std::thread::Builder::new()
++        .stack_size(vera20k_core::util::GAME_STACK_BYTES)
++        .spawn(run)?
++        .join()
++        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++}
++
++struct Probe<'a> {
++    terrain: &'a ResolvedTerrainGrid,
++    receiver: FootEntryReceiver<'a>,
++}
++
++impl SearchFootEntry for Probe<'_> {
++    fn classify(&self, query: SearchEntryQuery) -> Result<u8, String> {
++        let at = |(x, y): (u16, u16)| self.terrain.native_cell_identity((x as i16, y as i16));
++        let cell = match query.candidate {
++            SearchEntryCandidate::CopiedCoord(coord) => at(coord),
++            SearchEntryCandidate::RetainedNativeCell(cell) => cell,
++        };
++        self.receiver.can_enter(
++            cell,
++            InfantryEntryArgs {
++                direction: query.direction,
++                height: query.path_height,
++                previous_cell: query.from.map(at),
++            },
++        )
++    }
++}
++
++fn probe_route(
++    scene: &mut HeadlessScenario,
++    args: &[std::ffi::OsString],
++) -> Result<serde_json::Value> {
++    anyhow::ensure!(
++        args.len() >= 3,
++        "supply a ground unit type followed by at least two X,Y checkpoints"
++    );
++    let unit = args[0].to_str().context("unit type must be UTF-8")?;
++    let points = args[1..]
++        .iter()
++        .map(|p| -> Result<(u16, u16)> {
++            let (x, y) = p
++                .to_str()
++                .and_then(|p| p.split_once(','))
++                .context("expected X,Y")?;
++            Ok((x.parse()?, y.parse()?))
++        })
++        .collect::<Result<Vec<_>>>()?;
++    let rules = &scene.runtime.resources.rules;
++    let sim = &mut scene.runtime.simulation;
++    let object = rules.object(unit).context("unknown unit type")?;
++    let owner = sim
++        .session()
++        .active_player_view_house()
++        .context("no player house")?;
++    let owner = sim.interner().resolve(owner).to_string();
++    let (x, y) = points[0];
++    let id = sim
++        .spawn_object(unit, &owner, x, y, 0, rules)
++        .context("could not spawn unit at the start")?;
++    let terrain = sim.resolved_terrain().context("missing terrain")?;
++    let paths = sim.path_grid().context("missing path grid")?;
++    anyhow::ensure!(
++        points.iter().all(|&(x, y)| terrain.cell(x, y).is_some()),
++        "checkpoint outside map"
++    );
++    let receiver = sim
++        .entry_reads(rules)
++        .receiver(id)
++        .map_err(anyhow::Error::msg)?;
++    let actor = Probe { terrain, receiver };
++    let mz = object.movement_zone;
++    let mut legs = Vec::new();
++    let mut layer = MovementLayer::Ground;
++    for pair in points.windows(2) {
++        let (from, to) = (pair[0], pair[1]);
++        let mut result = serde_json::json!({"from":from,"to":to,"reached":false});
++        match find_layered_path_zoned_marker_detailed_with(
++            paths,
++            from,
++            layer,
++            to,
++            sim.zone_grid(),
++            mz,
++            Some(mz),
++            Some(terrain),
++            None,
++            None,
++            1,
++            &actor,
++            true,
++            sim.playfield_bounds(),
++            None,
++        ) {
++            Ok(path) => {
++                if let Some(end) = path.last() {
++                    result["reached"] = serde_json::json!((end.rx, end.ry) == to);
++                    layer = end.layer;
++                }
++                result["path"] = serde_json::json!(
++                    path.iter()
++                        .map(|step| (
++                            step.rx,
++                            step.ry,
++                            step.path_height(),
++                            step.layer == MovementLayer::Bridge
++                        ))
++                        .collect::<Vec<_>>()
++                );
++            }
++            Err(err) => result["error"] = serde_json::json!(format!("{err:?}")),
++        }
++        if result["reached"] != true {
++            layer = MovementLayer::Ground;
++        }
++        legs.push(result);
++    }
++    Ok(
++        serde_json::json!({"type":unit,"speed":format!("{:?}",object.speed_type),
++        "zone":format!("{mz:?}"),"reached_all":legs.iter().all(|l|l["reached"]==true),
++        "fields":["x","y","height","on_bridge"],"legs":legs}),
++    )
++}
++
++fn run() -> Result<()> {
++    let args: Vec<_> = std::env::args_os().collect();
++    let [_, retail, folder, map, out, probe @ ..] = args.as_slice() else {
++        anyhow::bail!("usage: terrain-runs RETAIL MOD MAP OUTPUT [UNIT X,Y X,Y ...]");
++    };
++    let map = map.to_str().context("map must be UTF-8")?;
++    let retail = Path::new(retail);
++    let folder = ModFolder::open(Path::new(folder), None)?;
++    let config = mod_resources(
++        &folder,
++        &ModDefinition::read(&folder).map_err(anyhow::Error::msg)?,
++        &Default::default(),
++    )
++    .map_err(anyhow::Error::msg)?;
++    let ares = config
++        .effective_ares(Default::default())
++        .map_err(anyhow::Error::msg)?;
++    let phobos = config
++        .effective_phobos(Default::default())
++        .map_err(anyhow::Error::msg)?;
++    eprintln!(
++        "archives={:?} ini={:?} ares={ares:?} phobos={phobos:?}",
++        config.archives, config.ini
++    );
++    let mut assets = GameAssetManager::with_mod_and_ares(
++        retail,
++        Some(&folder),
++        MediaArchiveMode::STOCK_DIGITAL,
++        ares,
++        &config.archives,
++    )?
++    .with_resource_config(&config)?;
++    assets.set_kratos_setting(
++        config
++            .effective_kratos(Default::default())
++            .map_err(anyhow::Error::msg)?,
++    );
++    assets.set_phobos_setting(phobos);
++    assets.open_for_play();
++
++    vera20k_map::map::scenario_sources::register_loose_yro_archives(retail, &mut assets)?;
++    let descriptor = battle_launch(&assets, map)?;
++    let mut scene = load_selected(
++        retail,
++        map,
++        0x5eed,
++        &mut assets,
++        SelectedScenario::Battle(&descriptor),
++    )
++    .map_err(anyhow::Error::msg)?;
++    let sim = scene.sim();
++    let grid = sim.resolved_terrain().context("missing terrain")?;
++    let paths = sim.path_grid().context("missing paths")?;
++    let mut runs = Vec::<[i32; 5]>::new();
++    for y in 0..grid.height().min(512) {
++        for x in 0..grid.width().min(512) {
++            let (Some(cell), Some(path)) = (grid.cell(x, y), paths.cell(x, y)) else {
++                continue;
++            };
++            let deck = path.bridge_structural && path.bridge_walkable;
++            let ramp = path.transition && path.bridge_walkable;
++            if !deck && !ramp {
++                let costs = grid.land_speed_costs(i32::from(cell.land_type));
++                if !path.ground_walkable
++                    || ![SpeedType::Foot, SpeedType::Track]
++                        .into_iter()
++                        .all(|t| costs.cost_for_speed_type(t).is_some_and(|c| !c.is_zero()))
++                {
++                    continue;
++                }
++            }
++            let level = if deck {
++                i32::from(path.bridge_deck_level as i8)
++            } else {
++                i32::from(path.signed_level())
++            };
++            let kind = if deck {
++                2
++            } else if ramp || path.slope_type != 0 {
++                1
++            } else {
++                0
++            };
++            let (x, y) = (i32::from(x), i32::from(y));
++            if let Some(row) = runs.last_mut()
++                && row[0] == y
++                && row[2] + 1 == x
++                && row[3] == level
++                && row[4] == kind
++            {
++                row[2] = x;
++            } else {
++                runs.push([y, x, x, level, kind]);
++            }
++        }
++    }
++    let mut report = serde_json::json!({
++        "static_test_only":true,"width":grid.width(),"height":grid.height(),"roads":runs
++    });
++    if !probe.is_empty() {
++        report["native_route"] = probe_route(&mut scene, probe)?;
++    }
++    std::fs::write(out, serde_json::to_vec(&report)?)?;
++    Ok(())
++}
+diff --git a/src/i18n/vera20k.en.ini b/src/i18n/vera20k.en.ini
+index 5c796f625e53b7b42650db3a2cee6e6d3fd3565c..f857224cf0c5db07409ac0dd1d6f1c895965cd46 100644
+--- a/src/i18n/vera20k.en.ini
++++ b/src/i18n/vera20k.en.ini
+@@ -266,6 +266,8 @@ VERA:RenderInterpolation=Smooth unit movement
+ VERA:RenderInterpolationHelp=Shows unit movement between ticks, with a one-tick delay.
+ VERA:HighRefreshRateInBattle=High refresh rate in battle
+ VERA:HighRefreshRateInBattleHelp=Show unit movement at up to your screen's refresh rate. May use more GPU power.
++VERA:RenderGpu=Rendering GPU
++VERA:RenderGpuHelp=Select the graphics card used after restarting the game.
+ VERA:GraphicsApi=Graphics API
+ VERA:GraphicsApiHelp=Auto: the game picks, switching if a start fails. Pick one to use it alone. Applies next start.
+ VERA:GraphicsApiAuto=Auto
+diff --git a/src/i18n/vera20k.zh-CN.ini b/src/i18n/vera20k.zh-CN.ini
+index d57f8798c6792db84d6f89192e7c3684ee2f15e4..aab0ef44fc742ee1f521da3084ccc38ecde59b52 100644
+--- a/src/i18n/vera20k.zh-CN.ini
++++ b/src/i18n/vera20k.zh-CN.ini
+@@ -240,6 +240,8 @@ VERA:RenderInterpolation=平滑单位移动
+ VERA:RenderInterpolationHelp=在模拟帧之间平滑显示单位移动，延迟一个模拟帧。
+ VERA:HighRefreshRateInBattle=战场高刷新率
+ VERA:HighRefreshRateInBattleHelp=战场帧率最高可达显示器刷新率，让单位移动更流畅。可能增加显卡负载。
++VERA:RenderGpu=渲染显卡
++VERA:RenderGpuHelp=选择负责游戏渲染的显卡，重启游戏后生效。
+ VERA:GraphicsApi=图形 API
+ VERA:GraphicsApiHelp=自动：由游戏选择，启动失败时换用另一个。选定一个则只用它。下次启动生效。
+ VERA:GraphicsApiAuto=自动
+diff --git a/src/render/gpu.rs b/src/render/gpu.rs
+index b57a5cf560992e1356598013d6e6fafc12e81dcf..3a51fdb1af42950347c184c41d55da98f02db45d 100644
+--- a/src/render/gpu.rs
++++ b/src/render/gpu.rs
+@@ -1669,7 +1669,27 @@ async fn choose_adapter(
+         "GPU startup phase: instance and surface at {:?}",
+         phase_timer.elapsed()
+     );
+-    let first = instance.request_adapter(&adapter_options(&surface)).await;
++    let cards: Vec<_> = instance.enumerate_adapters(surface_backends).await.into_iter()
++        .filter(|a| a.is_surface_supported(&surface))
++        .collect();
++    let mut names = vec![String::new()];
++    for card in &cards {
++        let name = card.get_info().name;
++        if !name.contains(['\r', '\n', '\0']) && !names.contains(&name) {
++            names.push(name);
++        }
++    }
++    let _ = crate::util::config::RENDER_ADAPTERS.set(names);
++    let chosen = std::env::var("VERA_MO_GPU").ok().or_else(||
++        crate::util::config::PREFERRED_ADAPTER.get().cloned()).unwrap_or_default();
++    let first = if chosen.is_empty() {
++        instance.request_adapter(&adapter_options(&surface)).await
++    } else if let Some(card) = cards.into_iter().find(|a| a.get_info().name.eq_ignore_ascii_case(&chosen)) {
++        log::info!("RenderGPU selected {chosen}");
++        Ok(card)
++    } else {
++        anyhow::bail!("RenderGPU={chosen} is unavailable. Set RenderGPU=Auto in VERA.INI to reset.")
++    };
+     log::info!(
+         "GPU startup phase: adapter requested at {:?}",
+         phase_timer.elapsed()
+diff --git a/src/sim/ares_garrison_tests.rs b/src/sim/ares_garrison_tests.rs
+index 6f06bd1aa166b45c8c31a6a528ede9bb3bc1f26c..72e3b1af6be167ea08d6177a56bd80c5f5975095 100644
+--- a/src/sim/ares_garrison_tests.rs
++++ b/src/sim/ares_garrison_tests.rs
+@@ -191,3 +191,203 @@ fn delegated_trench_redirect_only_checks_occupants_that_would_move() {
+     assert_eq!(occupants(&sim, source), [unauthorized]);
+     assert_eq!(occupants(&sim, one_slot), [resident, authorized]);
+ }
++
++// MO 3.3.6: a grenadier uses the secondary against urban armor. The
++// projectile forces penetration, then 500 * 2% * 2000% hits one occupier.
++fn fire_at_garrison(
++    strength: i32,
++    count: u16,
++    inf_death: Option<u8>,
++    frames: u32,
++) -> (Vec<i32>, i32) {
++    use crate::sim::command::{Command, CommandEnvelope};
++    use crate::sim::world::LifecycleTestEvent;
++    let _ares = crate::rules::ares_switch::read_ares_way(true);
++    let text = RULES
++        .replace("1=E2\n", "1=E2\n2=RIOT\n")
++        .replace("0=AP\n", "0=AP\n1=GunWH\n2=GrenadeWH\n3=FlashWH\n")
++        .replace(
++            "[GI]\nStrength=100",
++            &format!("[GI]\nArmor=flak_t1\nStrength={strength}"),
++        )
++        .replace("[BNK]\n", "[BNK]\nArmor=garrison_a\n")
++        .replace("UC.PassThrough=100%", "UC.PassThrough=1%")
++        .replace(
++            "UC.DamageMultiplier=50%",
++            if inf_death.is_none() {
++                "UC.FatalRate=100%"
++            } else {
++                "UC.DamageMultiplier=2%"
++            },
++        )
++        + r#"
++[ArmorTypes]
++flak_t1=flak
++garrison_a=steel
++[RIOT]
++Strength=265
++Speed=6
++Sight=7
++Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
++Primary=RiotGun
++Secondary=RiotGrenade
++[RiotGun]
++Damage=60
++ROF=30
++Range=8.5
++Projectile=Invisible
++Warhead=GunWH
++[GunWH]
++Verses=160%,150%,140%,5%,5%,5%,5%,5%,5%,50%,50%
++Versus.garrison_a=0%
++[RiotGrenade]
++Damage=500
++ROF=105
++Range=8.5
++MinimumRange=3
++Projectile=GrenadeP
++Speed=40
++Warhead=GrenadeWH
++Lobber=yes
++[GrenadeP]
++Arcing=yes
++SubjectToElevation=yes
++SubjectToTrenches=no
++FlakScatter=yes
++Airburst=yes
++AirburstWeapon=Flash
++AirburstSpread=0.5
++[GrenadeWH]
++Verses=20%,20%,20%,1%,1%,1%,1%,1%,1%,1%,1%
++Versus.garrison_a=1%
++Versus.garrison_a.PassiveAcquire=yes
++Versus.flak_t1=2000%
++InfDeath=1
++CellSpread=1
++PercentAtMax=.25
++[Flash]
++Damage=1
++ROF=105
++Range=1
++Projectile=Invisible
++Speed=100
++Warhead=FlashWH
++[FlashWH]
++Verses=3%,3%,3%,0%,0%,0%,0%,0%,0%,0%,0%
++CellSpread=1
++"#;
++    let text = text.replace(
++        "InfDeath=1",
++        &format!("InfDeath={}", inf_death.unwrap_or(1)),
++    );
++    let rules = RuleSet::from_ini_with_fixed_art_for_test(
++        &crate::sim::arena_fixture::clear_ground_ini(&text),
++        &IniFile::from_str(
++            "[BNK]\nFoundation=2x2\n[RIOT]\nFireUp=2\nSecondaryFireFLH=80,20,40\n\
++             Sequence=RIOTSequence\n[RIOTSequence]\nReady=0,1,1\nGuard=0,1,1\n\
++             FireUp=8,6,6\nSecondaryFire=56,6,6\n\
++             [GI]\nSequence=GISequence\n[GISequence]\nReady=0,1,1\nDie1=64,8,0\nDie2=72,8,0\n",
++        ),
++    )
++    .unwrap();
++    let (mut sim, grid) = arena(&rules);
++    crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
++    sim.resolve_type_handles(&rules);
++    sim.session.game_options_mut_for_test().short_game = false;
++    let attacker_id = spawn(&mut sim, &rules, "RIOT", "Americans", 10, 10);
++    let target_id = spawn(&mut sim, &rules, "BNK", "Russians", 15, 10);
++    let mut riders = Vec::new();
++    for n in 0..count {
++        let rider = spawn(&mut sim, &rules, "GI", "Russians", 16 + n, 14);
++        sim.techno_limbo_with_context(rider, UninitContext::new(&rules));
++        assert!(
++            sim.substrate
++                .attach_garrison_occupant(target_id, rider)
++                .is_some()
++        );
++        riders.push(rider);
++    }
++    crate::sim::arena_fixture::discover(&mut sim, target_id);
++    let owner = sim.substrate.entities.get(attacker_id).unwrap().owner();
++    let cmd = [CommandEnvelope::new(
++        owner,
++        sim.session.tick() + 1,
++        Command::Attack {
++            attacker_id,
++            target_id,
++        },
++    )];
++    for i in 0..frames {
++        let out = sim.advance_tick(
++            if i == 0 { &cmd } else { &[] },
++            Some(&rules),
++            Some(&grid),
++            None,
++            67,
++        );
++        assert!(out.frame_committed);
++    }
++    let entities = &sim.substrate.entities;
++    let inside = entities
++        .get(target_id)
++        .unwrap()
++        .passenger_role()
++        .occupants();
++    for rider in riders {
++        let alive = entities.health(rider).is_some_and(|hp| hp.current() > 0)
++            && entities.is_object_alive(rider);
++        let queued = LifecycleTestEvent::PendingDeleteQueued { stable_id: rider };
++        assert_eq!(
++            sim.lifecycle_test_events
++                .iter()
++                .filter(|e| **e == queued)
++                .count(),
++            usize::from(!alive)
++        );
++        assert_eq!(
++            inside.ids().contains(&rider),
++            alive,
++            "garrison slot for {rider}"
++        );
++        if let Some(unit) = entities.get(rider) {
++            assert!(alive, "dead occupant {rider} was never retired");
++            assert_eq!(
++                unit.passenger_role().inside_transport_id(),
++                alive.then_some(target_id)
++            );
++        }
++    }
++    assert!(inside.fire_index() < inside.count().max(1));
++    (
++        inside
++            .ids()
++            .iter()
++            .map(|&id| entities.health(id).unwrap().current())
++            .collect(),
++        entities.health(target_id).unwrap().current(),
++    )
++}
++
++#[test]
++fn arcing_secondary_clears_one_slot_per_lethal_hit_and_preserves_the_building() {
++    assert_eq!(fire_at_garrison(135, 2, Some(1), 95), (vec![135], 1000));
++    for death in [0, 1, 2, 3] {
++        assert_eq!(fire_at_garrison(135, 2, Some(death), 200), (vec![], 1000));
++    }
++}
++
++#[test]
++fn nonlethal_garrison_hit_keeps_the_wounded_rider_attached() {
++    assert_eq!(fire_at_garrison(500, 1, Some(1), 95), (vec![300], 1000));
++}
++
++#[test]
++fn instant_garrison_kill_does_not_require_lethal_damage() {
++    assert_eq!(fire_at_garrison(500, 1, None, 95), (vec![], 1000));
++}
++
++#[test]
++fn empty_garrison_still_takes_structural_damage() {
++    let (inside, hp) = fire_at_garrison(135, 0, Some(1), 95);
++    assert!(inside.is_empty() && hp < 1000);
++}
+diff --git a/src/sim/ares_tiberium_storage_tests.rs b/src/sim/ares_tiberium_storage_tests.rs
+index 99c44575e8fccc36055b1fe248c261670f4712eb..a66818586a0536878aad9cabed01db5a2b6631f9 100644
+--- a/src/sim/ares_tiberium_storage_tests.rs
++++ b/src/sim/ares_tiberium_storage_tests.rs
+@@ -105,6 +105,31 @@ fn house_stored(sim: &Simulation, owner: InternedId) -> i32 {
+ /// rest is lost. A refinery without the key pays cash and no score.
+ /// The trainer's AI income percent reaches the real payment owner: a computer
+ /// refinery pays twice the bales, the human refinery beside it keeps retail.
++#[test]
++fn mo_local_income_scales_only_the_selected_seat() {
++    let rules = rules();
++    let mut sim = Simulation::new();
++    for (i, name) in ["Americans", "Soviets", "British"].iter().enumerate() {
++        let owner = sim.interner.intern(name);
++        let mut h = HouseState::new(owner, i as i32, Some(owner), i == 0, 1000, 10);
++        h.seat_bot(i == 1);
++        sim.houses.register(h);
++    }
++    assert_eq!(sim.start_offline_bot_income(0, 10), None);
++    assert_eq!(sim.start_offline_bot_income(2, 10), None);
++    assert_eq!(sim.start_offline_bot_income(1, 1), None);
++    assert_eq!(sim.start_offline_bot_income(1, 11), None);
++    assert_eq!(sim.start_offline_bot_income(1, 10), Some(10000));
++    assert_eq!(sim.start_offline_bot_income(1, 10), None);
++    for (i, name) in ["Americans", "Soviets", "British"].iter().enumerate() {
++        let owner = sim.interner.intern(name);
++        let refinery = sim.spawn_object("CASHREFN", *name, 6 + i as u16 * 5, 6, 0, &rules).unwrap();
++        deposit(&mut sim, &rules, refinery, 10);
++        sim.add_credits(owner, 100);
++        assert_eq!(sim.houses[&owner].economy().credits(), if i == 1 { 12600 } else { 1350 });
++    }
++}
++
+ #[test]
+ fn trainer_ai_income_scales_a_computer_refinery_payment() {
+     use crate::sim::cheats::{CheatFlags, DebugSessionContext};
+diff --git a/src/sim/combat/world_receiver.rs b/src/sim/combat/world_receiver.rs
+index d58e70222b3398852f3103b8a83b253fc6504dd7..8ab081514c4006236d6cf84f23d61964755ec7fa 100644
+--- a/src/sim/combat/world_receiver.rs
++++ b/src/sim/combat/world_receiver.rs
+@@ -3135,7 +3135,7 @@ fn emit_detonation_receivers<'r>(
+             )
+             .is_some()
+                 && let Some(hit) = detonation_phases::occupant_hit(
+-                    &mut world.substrate.entities,
++                    &world.substrate.entities,
+                     &world.interner,
+                     &world.projectiles,
+                     &mut world.scenario_rng,
+@@ -3143,7 +3143,8 @@ fn emit_detonation_receivers<'r>(
+                     detonation,
+                 )
+             {
+-                if let Some(event) = hit.damage {
++                let instant = hit.damage.is_none();
++                let killed = if let Some(event) = hit.damage {
+                     // The pings follow the receiver's effects in `effects`, so
+                     // they gather apart first.
+                     let mut pings = Vec::new();
+@@ -3155,29 +3156,56 @@ fn emit_detonation_receivers<'r>(
+                         overlay_registry,
+                         &mut pings,
+                     );
++                    let killed = death.despawned_ids.contains(&hit.victim)
++                        || !world.substrate.entities.is_object_alive(hit.victim);
+                     out.effects.append(death);
+                     out.effects.under_attack_events.append(&mut pings);
++                    killed
+                 } else {
+-                    detonation_phases::announce_dead_occupant(
+-                        &world.substrate.entities,
+-                        &mut world.interner,
+-                        &world.session,
+-                        &mut world.sound_events,
+-                        &world.houses,
+-                        rules,
++                    true
++                };
++                if killed
++                    && let Some(inside) = detonation_phases::unlink_dead_occupant(
++                        &mut world.substrate.entities,
++                        hit.building_id,
+                         hit.victim,
+-                    );
+-                    // Wasm module exit events (garrison form) before the UnInit.
+-                    for event in ModuleEvent::garrison_left(hit.building_id, hit.victim, hit.inside)
+-                    {
++                    )
++                {
++                    if instant {
++                        detonation_phases::announce_dead_occupant(
++                            &world.substrate.entities,
++                            &mut world.interner,
++                            &world.session,
++                            &mut world.sound_events,
++                            &world.houses,
++                            rules,
++                            hit.victim,
++                        );
++                    }
++                    for event in ModuleEvent::garrison_left(hit.building_id, hit.victim, inside) {
+                         world.raise_module_event(rules, run.effects(), event);
+                     }
+-                    crate::sim::passenger::garrison_eject::uninit_garrison_passenger_without_exit(
+-                        &mut world.substrate.entities,
+-                        &mut world.substrate.call_follow_ups,
+-                        hit.victim,
+-                    );
+-                    world.apply_call_follow_ups(rules, run.effects());
++                    // An InfDeath=1/2 sequence normally finishes on the
++                    // infantry's next animation visits. An occupant in limbo
++                    // gets no such visits. Finish only a retained dead rider;
++                    // other damage recipes may already have retired it.
++                    if instant
++                        || world.substrate.entities.get_with_core(hit.victim).is_some_and(
++                            |(rider, core)| {
++                                core.status().is_object_alive()
++                                    && core.status().in_limbo()
++                                    && core.health().current() <= 0
++                                    && !rider.passenger_role().is_inside_transport()
++                            },
++                        )
++                    {
++                        crate::sim::passenger::garrison_eject::uninit_garrison_passenger_without_exit(
++                            &mut world.substrate.entities,
++                            &mut world.substrate.call_follow_ups,
++                            hit.victim,
++                        );
++                        world.apply_call_follow_ups(rules, run.effects());
++                    }
+                     refresh_spatial_threat(
+                         &mut world.substrate,
+                         &world.interner,
+diff --git a/src/sim/combat/world_receiver/detonation_phases.rs b/src/sim/combat/world_receiver/detonation_phases.rs
+index 620185c85e14fb8923c3fbc0f387a73fd19fbe12..6987670bdbd76c9e92ff70f668c55219b1a64b56 100644
+--- a/src/sim/combat/world_receiver/detonation_phases.rs
++++ b/src/sim/combat/world_receiver/detonation_phases.rs
+@@ -174,9 +174,7 @@ pub(super) fn abduction_target<'r>(
+ pub(super) struct OccupantHit {
+     pub(super) building_id: u64,
+     pub(super) victim: u64,
+-    /// How many occupants stay inside.
+-    pub(super) inside: i32,
+-    /// The damage he receives; none when he was taken out of the list to die.
++    /// None denotes an outright UC.FatalRate death without a damage receiver.
+     pub(super) damage: Option<EntityDamageEvent>,
+ }
+ 
+@@ -192,7 +190,7 @@ pub(super) struct OccupantHit {
+ /// (not ignoring defences, no passenger escape). None when nothing passed
+ /// through.
+ pub(super) fn occupant_hit(
+-    entities: &mut EntityStore,
++    entities: &EntityStore,
+     interner: &crate::sim::intern::StringInterner,
+     projectiles: &ProjectileStore,
+     rng: &mut crate::sim::rng::SimRng,
+@@ -229,12 +227,6 @@ pub(super) fn occupant_hit(
+     }
+     let fatal_rate = f64::from_bits(ext.uc_fatal_rate.bits());
+     let damage = if fatal_rate > 0.0 && rng.random_double() < fatal_rate {
+-        if let Some(building) = entities.get_mut_if_object_alive(building_id) {
+-            building
+-                .passenger_role_mut()
+-                .occupants_mut()
+-                .remove_expired(victim);
+-        }
+         None
+     } else {
+         // `static_cast<int>(std::ceil(Health * multiplier))`; Health is the
+@@ -253,17 +245,40 @@ pub(super) fn occupant_hit(
+             },
+         ))
+     };
+-    let inside = entities.get(building_id).map_or(0, |building| {
+-        building.passenger_role().occupants().ids().len() as i32
+-    });
+     Some(OccupantHit {
+         building_id,
+         victim,
+-        inside,
+         damage,
+     })
+ }
+ 
++/// An ordinary lethal hit can already have retired the infantry by the time
++/// ReceiveDamage returns. The general pointer expiry path only clears a
++/// building's occupant slots during placement. Retire this slot explicitly,
++/// without uninitializing a damage victim twice or disturbing other riders.
++pub(super) fn unlink_dead_occupant(
++    entities: &mut EntityStore,
++    building_id: u64,
++    victim: u64,
++) -> Option<i32> {
++    let occupants = entities
++        .get_mut_if_object_alive(building_id)?
++        .passenger_role_mut()
++        .occupants_mut();
++    let before = occupants.count();
++    occupants.remove_expired(victim);
++    let remaining = occupants.count();
++    if remaining == before {
++        return None;
++    }
++    if let Some(rider) = entities.get_mut(victim)
++        && rider.passenger_role().inside_transport_id() == Some(building_id)
++    {
++        rider.passenger_role_mut().clear_carrier_relation();
++    }
++    Some(remaining)
++}
++
+ /// Announce an occupant a shot killed inside his building (`Destroyed`, the
+ /// Death_Announcement slot).
+ pub(super) fn announce_dead_occupant(
+diff --git a/src/sim/credit_income.rs b/src/sim/credit_income.rs
+index 11168ea89fcfd1786cec7c9e08e8c1a2255186bb..8a96f6751169fb1a81ea634ffd5048f7eb093045 100644
+--- a/src/sim/credit_income.rs
++++ b/src/sim/credit_income.rs
+@@ -89,6 +89,16 @@ fn produce_cash_fires(timer: CdTimer, frame: u32) -> bool {
+ }
+ 
+ impl crate::sim::world::Simulation {
++    /// The caller has checked the LocalCommander seat, alliance and offline mode.
++    pub fn start_offline_bot_income(&mut self, index: usize, factor: u8) -> Option<i32> {
++        if self.session().execution_topology().is_lockstep() {
++            return None;
++        }
++        let owner = *self.houses.order().get(index)?;
++        let house = self.houses.get_mut(&owner)?;
++        house.start_local_income(factor).then(|| house.economy().available_money())
++    }
++
+     /// [`add_credits`] on `owner`'s wallet (`HouseClass::Add_Credits @ 0x004F9950`).
+     pub fn add_credits(&mut self, owner: InternedId, amount: i32) {
+         add_credits(&mut self.houses, owner, amount);
+@@ -103,6 +113,20 @@ pub fn add_credits(houses: &mut Houses, owner: InternedId, amount: i32) {
+     }
+ }
+ 
++// Only recurring ProduceCash and its capture payout. Refunds, sales, scenario
++// transfers and other AddMoney actions must not compound.
++fn pay_building_income(houses: &mut Houses, owner: InternedId, amount: i32) {
++    let amount = if let Some(house) = houses.get(&owner)
++        && amount > 0 && house.local_income() > 1
++    {
++        amount.saturating_mul(house.local_income())
++            .min(i32::MAX.saturating_sub(house.economy().available_money()))
++    } else {
++        amount
++    };
++    add_credits(houses, owner, amount);
++}
++
+ /// [`Economy::spend_money`](crate::sim::economy::Economy::spend_money) on
+ /// `owner`'s wallet (`HouseClass::Spend_Money @ 0x004F9790`).
+ pub(crate) fn spend_money(houses: &mut Houses, owner: InternedId, amount: i32) {
+@@ -201,7 +225,7 @@ fn stock_produce_cash_on_owner_change(
+     let startup = obj.produce_cash_startup;
+     let delay = obj.produce_cash_delay;
+     let frame = session.binary_frame();
+-    add_credits(houses, new_owner, startup);
++    pay_building_income(houses, new_owner, startup);
+     if let Some(cash) = substrate.entities.produce_cash_mut(stable_id) {
+         cash.arm(frame, delay);
+     }
+@@ -302,7 +326,7 @@ fn ares_produce_cash_on_owner_change(
+         return;
+     }
+     if amount > 0 {
+-        add_credits(houses, new_owner, amount);
++        pay_building_income(houses, new_owner, amount);
+     } else {
+         spend_money(houses, new_owner, amount.wrapping_neg());
+     }
+@@ -474,7 +498,7 @@ fn stock_produce_cash_step(
+         return;
+     }
+     if amount > 0 {
+-        add_credits(&mut *houses, owner, amount);
++        pay_building_income(&mut *houses, owner, amount);
+     } else {
+         spend_money(&mut *houses, owner, amount.wrapping_neg());
+     }
+@@ -543,7 +567,7 @@ fn ares_produce_cash_step(
+     }
+     add_produce_cash_display(interner, &mut *substrate, stable_id, amount, rules);
+     if amount > 0 {
+-        add_credits(&mut *houses, owner, amount);
++        pay_building_income(&mut *houses, owner, amount);
+     } else {
+         spend_money(&mut *houses, owner, amount.wrapping_neg());
+     }
+@@ -1246,6 +1270,21 @@ mod tests {
+     use crate::sim::command::{Command, CommandEnvelope};
+     use crate::sim::house_state::HouseState;
+ 
++    #[test]
++    fn mo_local_income_oil_is_linear_and_separate_from_refunds() {
++        for factor in 1..=10u8 {
++            let mut sim = crate::sim::world::Simulation::new();
++            let owner = house(&mut sim.interner, &mut sim.houses, "Soviets", false, 500);
++            sim.houses.get_mut(&owner).unwrap().seat_bot(true);
++            sim.start_offline_bot_income(0, factor);
++            pay_building_income(&mut sim.houses, owner, 500);
++            pay_building_income(&mut sim.houses, owner, 20);
++            spend_money(&mut sim.houses, owner, 100);
++            add_credits(&mut sim.houses, owner, 100);
++            assert_eq!(credits(&sim.houses, owner), 1020 * i32::from(factor));
++        }
++    }
++
+     #[test]
+     fn sparse_drain_avoids_default_storage_and_roundtrips() {
+         let mut drain = crate::util::sparse::Sparse::<Drain>::default();
+diff --git a/src/sim/docking/bunker_install.rs b/src/sim/docking/bunker_install.rs
+index cf9a254b3ee26fcaf71bc4bc2d7c44aa3e42afe6..1e417908080ed927c5c19d970be262f5f4020da6 100644
+--- a/src/sim/docking/bunker_install.rs
++++ b/src/sim/docking/bunker_install.rs
+@@ -804,6 +804,62 @@ mod tests {
+         );
+     }
+ 
++    /// Exercise both orders the local seat uses, without a renderer or retail fixtures.
++    #[test]
++    fn local_seat_enters_and_leaves_single_tank_bunker() {
++        use crate::rules::ini_parser::IniFile;
++        use crate::sim::command::{Command, CommandEnvelope};
++        let rules = RuleSet::from_ini_with_fixed_art_for_test(
++            &crate::sim::arena_fixture::clear_ground_ini(
++                "[General]\n[Clear]\nTrack=100%\nWheel=100%\n[VehicleTypes]\n0=LTNK\n\
++                [BuildingTypes]\n0=NATBNK\n[AircraftTypes]\n[InfantryTypes]\n\
++                [LTNK]\nStrength=400\nSpeed=6\nROT=8\nTurret=yes\nPrimary=TestGun\n\
++                Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\nMovementZone=Normal\n\
++                [TestGun]\nDamage=25\nRange=6\nROF=30\nProjectile=Invisible\nWarhead=AP\n\
++                [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
++                [NATBNK]\nBunker=yes\nNumberOfDocks=1\nNumberImpassableRows=0\nStrength=975\n",
++            ),
++            &IniFile::from_str("[NATBNK]\nFoundation=2x2\n"),
++        ).unwrap();
++        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 4242);
++        crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
++        sim.resolve_type_handles(&rules);
++        sim.set_input_delay_ticks(0);
++        sim.session.set_binary_frame_for_test(1);
++        let fort = sim.spawn_object("NATBNK", "Americans", 10, 10, 0, &rules).unwrap();
++        let tank = sim.spawn_object("LTNK", "Americans", 6, 10, 0, &rules).unwrap();
++        let owner = sim.interner.intern("Americans");
++        let enter = Command::clicked_mission(
++            tank,
++            crate::sim::mission::MissionType::Enter,
++            crate::sim::combat::TargetKind::Entity(fort),
++        );
++        for (cmd, expected) in [
++            (enter, Some(tank)),
++            (Command::DeployMcv { entity_id: tank }, None),
++        ] {
++            sim.queue_command(CommandEnvelope::new(owner, sim.session.tick() + 1, cmd));
++            for _ in 0..600 {
++                let commands = sim.take_due_commands();
++                let grid = crate::sim::world::path_grid_snapshot(&sim.map.path_grid);
++                sim.advance_tick(&commands, Some(&rules), grid.as_deref(), None, 33);
++                let building = sim.entities().get(fort).unwrap();
++                if building.bunker.occupant() == expected
++                    && (expected.is_none() || rt(sim.entities(), fort).state() == BunkerState::Occupied)
++                {
++                    break;
++                }
++            }
++            assert_eq!(sim.entities().get(fort).unwrap().bunker.occupant(), expected);
++            let unit = sim.entities().get(tank).unwrap();
++            assert_eq!(unit.bunker.link().installed_in(), expected.map(|_| fort));
++            if expected.is_some() {
++                assert_eq!(rt(sim.entities(), fort).state(), BunkerState::Occupied);
++                assert!(sim.can_deploy_slash_unload(tank, &rules));
++            }
++        }
++    }
++
+     /// Issue #2235: a Rocketeer hovering over the bunker must not keep the
+     /// tank out. The air unit takes off, flies to the bunker's cell and holds
+     /// there (BalloonHover); the tank's Enter order follows.
+diff --git a/src/sim/ext_modules/client_reads.rs b/src/sim/ext_modules/client_reads.rs
+index 00bd168e20e1bbb8c0150c82b51c09e9b07dd062..923ab81c9ba1192252d2c5512414a45c58d414fe 100644
+--- a/src/sim/ext_modules/client_reads.rs
++++ b/src/sim/ext_modules/client_reads.rs
+@@ -634,6 +634,52 @@ pub fn sees_object(view: &ClientView<'_>, handle: i64) -> bool {
+     }
+ }
+ 
++/// Current player's identity for the read-only build area query.
++pub fn client_house_id(view: &ClientView<'_>) -> Option<InternedId> {
++    view.me().id
++}
++
++/// A client cell query with a specific building selected.
++pub fn client_can_place(view: &ClientView<'_>, id: u32, x: u16, y: u16) -> bool {
++    let rules = &view.runtime.resources.rules;
++    let Some(ty) = super::techno_type(rules, id as i32) else {
++        return false;
++    };
++    if ty.building_upgrade().host().is_some() {
++        // Same host, owner and slot check used during installation.
++        return view.me().id.is_some_and(|owner| {
++            view.sim().upgrade_host_admits(owner, ty, (x, y), rules)
++        });
++    }
++    if ty.wall && !ty.to_overlay.as_deref()
++        .and_then(|name| rules.overlay_registry().id_for_name(name))
++        .and_then(|id| rules.overlay_registry().flags(id))
++        .is_some_and(|flags| flags.wall)
++    {
++        return false;
++    }
++    let Some(revealed) = property_id("Revealed") else {
++        return false;
++    };
++    if !ty.foundation.cell_offsets().all(|(dx, dy)| {
++        let (Some(a), Some(b)) = (x.checked_add_signed(dx), y.checked_add_signed(dy)) else {
++            return false;
++        };
++        matches!(get(view, super::cell_ref(a, b), revealed), Ok((1, Status::Ok)))
++    }) {
++        return false;
++    }
++    let mut at = view.own_view();
++    at.placing = Some(id);
++    let Some(prop) = property_id("Placeable") else {
++        return false;
++    };
++    matches!(
++        read_gated(view, super::cell_ref(x, y), prop, at),
++        Ok((1, Status::Ok))
++    )
++}
++
+ /// `client_get` for simulation references (kinds 0..4).
+ pub fn get(view: &ClientView<'_>, reference: i64, prop: i32) -> Result<(i64, Status), Invalid> {
+     read_gated(view, reference, prop, view.own_view())
+diff --git a/src/sim/ext_modules/orders.rs b/src/sim/ext_modules/orders.rs
+index 3cb70b6051d110bbf5578a3aade0def2016b8a29..aa1765b8c50035f77262bccecf9edf04fe0c77ca 100644
+--- a/src/sim/ext_modules/orders.rs
++++ b/src/sim/ext_modules/orders.rs
+@@ -607,6 +607,78 @@ fn order_command(kind: i32, target: Target, value: Option<u32>) -> Option<OrderC
+     })
+ }
+ 
++/// The only external seat is our inert Multi2 module. Its ordinary pending
++/// orders go through the same receiver as a Wasm bot on the next command step.
++pub fn offline_bot_ready(sim: &Simulation, house: usize) -> bool {
++    let claims = sim.ext_modules().claims();
++    !sim.session().execution_topology().is_lockstep()
++        && claims.bot_seat(house) == Some(1)
++        && claims.mask(house) == 15
++        && super::ext_slots(sim.ext_modules()).iter().any(|s| {
++            s.source == ModuleSource::Bot(1)
++                && s.name.as_deref() == Some("LocalCommander.wasm")
++                && s.started
++                && s.disabled.is_none()
++        })
++}
++
++/// Called only after the UI's offline, visibility and ownership checks.
++pub fn queue_offline_bot_order(
++    sim: &mut Simulation,
++    rules: &RuleSet,
++    house: usize,
++    order: &Order,
++) -> Status {
++    if !offline_bot_ready(sim, house) || sim.session().input_locked() {
++        return Status::Refused;
++    }
++    let Some(&owner) = sim.houses().order().get(house) else {
++        return Status::Gone;
++    };
++    if sim
++        .houses()
++        .get(&owner)
++        .is_none_or(|h| h.is_defeated() || h.is_human() || h.player_control())
++    {
++        return Status::Refused;
++    }
++    if plans(order.kind) && house_planning_source(sim.session(), sim.houses(), owner).is_none() {
++        return Status::Unsupported;
++    }
++    let checked = match check_order(sim.session(), rules, order) {
++        Ok(Ok(c)) => c,
++        Ok(Err(e)) => return e,
++        Err(_) => return Status::Refused,
++    };
++    if owned_units(sim.entities(), owner, &checked.units).len() != checked.units.len()
++        || !planning_admits(sim, rules, owner, &checked)
++    {
++        return Status::Refused;
++    }
++    let frame = sim.session().binary_frame();
++    let Some(slot) = ext_slots_mut(sim.ext_modules_mut())
++        .iter_mut()
++        .find(|s| s.source == ModuleSource::Bot(1))
++    else {
++        return Status::Gone;
++    };
++    let (count, entries) = slot
++        .orders
++        .iter()
++        .filter(|o| o.frame == frame)
++        .fold((0, 0), |(n, u), o| (n + 1, u + o.units.len()));
++    if count >= MAX_ORDERS_PER_FRAME || entries + order.units.len() > MAX_UNITS_PER_FRAME {
++        return Status::Refused;
++    }
++    slot.orders.push(PendingOrder {
++        house,
++        frame,
++        command: checked.command,
++        units: checked.units,
++    });
++    Status::Ok
++}
++
+ /// Takes the orders due in this command step, each as the player commands
+ /// its house's player would send. Units that are gone or no longer belong
+ /// to the house drop out (RFC 6g "Validation"); a defeated house's orders
+diff --git a/src/sim/house_state.rs b/src/sim/house_state.rs
+index cb9983c5d33b78e70b7ce750f461a7d289d1f4f2..281a5bbd2643a25c68aeaf6d7d44a89a0fd4bb35 100644
+--- a/src/sim/house_state.rs
++++ b/src/sim/house_state.rs
+@@ -667,6 +667,9 @@ pub struct HouseState {
+     /// Not saved.
+     #[serde(skip)]
+     bot_seat: bool,
++    /// Set only by the isolated MO offline ally host. Zero means standard economy.
++    #[serde(skip)]
++    local_income: u8,
+     /// Original House scalar difficulty fields. All seven biases begin at1.0
+     /// and both delays at0.0; the shared SetDifficulty owner replaces them.
+     #[serde(default)]
+@@ -1885,6 +1888,26 @@ impl HouseState {
+         self.bot_seat
+     }
+ 
++    pub(crate) fn local_income(&self) -> i32 {
++        if self.bot_seat && !self.is_human() && !self.player_control() {
++            i32::from(self.local_income.clamp(1, 10))
++        } else {
++            1
++        }
++    }
++
++    pub(crate) fn start_local_income(&mut self, factor: u8) -> bool {
++        if self.local_income != 0 || !(2..=10).contains(&factor) || !self.bot_seat
++            || self.is_human() || self.player_control() || self.multiplay_passive() || self.is_defeated()
++        {
++            return false;
++        }
++        self.local_income = factor;
++        let cash = self.economy.credits().max(0);
++        self.economy.add_credits(cash.saturating_mul(i32::from(factor)) - cash);
++        true
++    }
++
+     /// Seats (or unseats) a bot for this house: its launch slot at the
+     /// launch, then its seat's claim ([`crate::sim::houses::Houses::mark_bot_seats`]).
+     pub(crate) fn seat_bot(&mut self, bot_seat: bool) {
+@@ -3669,6 +3692,7 @@ impl HouseState {
+             recorded_commander: None,
+             bench_handicap: BenchHandicap::default(),
+             bot_seat: false,
++            local_income: 0,
+             multiplay_passive: false,
+             retired_controller: Default::default(),
+             retired_policy: Default::default(),
+@@ -3928,7 +3952,15 @@ pub fn income_mult_for_owner(
+         .and_then(|h| h.country)
+         .map(|c| rules.country_income_mult(interner.resolve(c)))
+         .unwrap_or(crate::util::native_x87::NativeF32Bits::ONE);
+-    house.map_or(mult, |h| h.bench_handicap.income(mult))
++    house.map_or(mult, |h| {
++        let base = h.bench_handicap.income(mult);
++        match h.local_income() {
++            1 => base,
++            factor => crate::util::native_x87::NativeF32Bits::from_bits(
++                (f32::from_bits(base.bits()) * factor as f32).to_bits(),
++            ),
++        }
++    })
+ }
+ 
+ /// VERA improvement, test only: what sim-bench takes from a computer house
+diff --git a/src/sim/movement/infantry_scatter.rs b/src/sim/movement/infantry_scatter.rs
+index 5a13831aa9c3d74e60629e1080333f00fdd0c455..d8c81b4e6023f9ba31b2b714dd9bad62ca04d1d9 100644
+--- a/src/sim/movement/infantry_scatter.rs
++++ b/src/sim/movement/infantry_scatter.rs
+@@ -384,6 +384,7 @@ impl Simulation {
+             self.map.overlay_grid.as_ref(),
+             self.session.binary_frame(),
+             id,
++            flags.player_order,
+             rules,
+         ) {
+             return self.infantry_scatter_destination(
+diff --git a/src/sim/movement/scatter.rs b/src/sim/movement/scatter.rs
+index f62f948b4effaab121e62a75406b6f28a25281d1..846709d969b4395d8761d6243c09360866163329 100644
+--- a/src/sim/movement/scatter.rs
++++ b/src/sim/movement/scatter.rs
+@@ -65,8 +65,7 @@ pub(super) fn mission_permits_scatter(
+     mission: crate::sim::mission::MissionCom,
+     rules: &RuleSet,
+ ) -> bool {
+-    crate::sim::mission::control::current_control(rules, &mission)
+-        .is_none_or(|entry| entry.scatter)
++    crate::sim::mission::control::current_control(rules, &mission).is_none_or(|entry| entry.scatter)
+ }
+ 
+ /// `UnitClass::Scatter` refusals before the coordinate
+@@ -362,8 +361,7 @@ pub(crate) fn foot_idle_scatter(
+     if binary_frame & 0x3F != 0x3F {
+         return;
+     }
+-    let (Some((entity, status)), Some(terrain)) =
+-        (entities.get_with_status(id), resolved_terrain)
++    let (Some((entity, status)), Some(terrain)) = (entities.get_with_status(id), resolved_terrain)
+     else {
+         return;
+     };
+@@ -535,6 +533,7 @@ fn unit_scatter_null(
+         overlays,
+         binary_frame,
+         id,
++        false,
+         rules,
+     ) {
+         // The setter is this scatter's last act: left for the world
+@@ -689,6 +688,7 @@ pub(super) fn scatter_nearby_cell(
+     overlays: Option<&OverlayGrid>,
+     binary_frame: u32,
+     id: u64,
++    fan_out: bool,
+     rules: &RuleSet,
+ ) -> Option<(u16, u16)> {
+     let (entity, status) = entities.get_with_status(id)?;
+@@ -699,32 +699,116 @@ pub(super) fn scatter_nearby_cell(
+         i32::from((seed.x / 256) as i16),
+         i32::from((seed.y / 256) as i16),
+     );
+-    nearby_passable_cell(
+-        playfield_bounds,
+-        playfield_size_height,
+-        occupancy,
+-        raw_occupation,
+-        entities,
+-        terrain_objects,
+-        zone_grid,
+-        path_grid,
+-        terrain,
+-        overlays,
+-        binary_frame,
+-        seed,
+-        NearbyArgs {
+-            check_height: true,
+-            ..NearbyArgs::plain(
+-                PassabilityArgs {
+-                    speed_type: object.speed_type,
+-                    required_zone_id: None,
+-                    movement_zone: MovementZone::Normal,
+-                    bridge_aware_zone: on_bridge,
+-                },
+-                NearbyFootprint::SINGLE,
+-            )
+-        },
+-    )
++    let find = |target_cell| {
++        nearby_passable_cell(
++            playfield_bounds,
++            playfield_size_height,
++            occupancy,
++            raw_occupation,
++            entities,
++            terrain_objects,
++            zone_grid,
++            path_grid,
++            terrain,
++            overlays,
++            binary_frame,
++            seed,
++            NearbyArgs {
++                target_cell,
++                check_height: true,
++                ..NearbyArgs::plain(
++                    PassabilityArgs {
++                        speed_type: object.speed_type,
++                        required_zone_id: None,
++                        movement_zone: MovementZone::Normal,
++                        bridge_aware_zone: on_bridge,
++                    },
++                    NearbyFootprint::SINGLE,
++                )
++            },
++        )
++    };
++    // Ordered X events are applied one at a time. A previous soldier's
++    // NavCom is already set even though he still occupies this same cell.
++    // Do not introduce selection-local state or perturb the frame / RNG.
++    if fan_out
++        && let (Ok(x), Ok(y)) = (u16::try_from(seed.0), u16::try_from(seed.1))
++        && let Some(cell) = occupancy.get(x, y)
++    {
++        let layer = if on_bridge {
++            MovementLayer::Bridge
++        } else {
++            MovementLayer::Ground
++        };
++        let mut used = 0u8;
++        for occupant in cell.iter_layer(layer) {
++            if occupant.entity_id == id {
++                continue;
++            }
++            let Some(other) = entities.get(occupant.entity_id) else {
++                continue;
++            };
++            if other.category() == EntityCategory::Infantry
++                && other.owner() == entity.owner()
++                && let Some(NavTargetRef::Cell { rx, ry }) = other.navigation.nav_com()
++                && let Some(direction) = scatter_exit(seed, (rx, ry))
++            {
++                used |= 1 << direction;
++            }
++        }
++        if used != 0 {
++            return fan_out_cell(seed, used, find);
++        }
++    }
++    find(None)
++}
++
++fn scatter_exit(seed: (i32, i32), cell: (u16, u16)) -> Option<usize> {
++    let dest = (i32::from(cell.0), i32::from(cell.1));
++    let radius = seed.0.abs_diff(dest.0).max(seed.1.abs_diff(dest.1));
++    (radius > 0 && radius < u32::from(crate::sim::find_nearby_cell::RADIUS_HARD_CAP))
++        .then(|| crate::util::direction::direction_from_projected(seed, dest) as usize)
++}
++
++/// Aim for three roughly 120-degree sectors. The normal nearby-cell query
++/// still owns all terrain, height and bridge tests. If its nearest passable
++/// result was claimed, try the next bearing. A lone exit remains usable.
++fn fan_out_cell(
++    seed: (i32, i32),
++    used: u8,
++    find: impl Fn(Option<(i32, i32)>) -> Option<(u16, u16)>,
++) -> Option<(u16, u16)> {
++    let mut bearings = [0usize, 1, 2, 3, 4, 5, 6, 7];
++    bearings.sort_unstable_by_key(|&direction| {
++        let gap = (0usize..8)
++            .filter(|j| used & (1 << j) != 0)
++            .map(|j| {
++                let d = direction.abs_diff(j);
++                d.min(8 - d)
++            })
++            .min()
++            .unwrap_or(0);
++        (gap.abs_diff(3), direction)
++    });
++    // With the near ring blocked, aim at the same radius as the native
++    // selection. Looking only one tile out can miss the remaining exits.
++    let fallback = find(None)?;
++    let radius = (i32::from(fallback.0) - seed.0)
++        .abs()
++        .max((i32::from(fallback.1) - seed.1).abs());
++    for direction in bearings {
++        if used & (1 << direction) != 0 {
++            continue;
++        }
++        let (dx, dy) = crate::util::direction::DIRECTION_DELTAS[direction];
++        let cell = find(Some((seed.0 + dx * radius, seed.1 + dy * radius)))?;
++        if let Some(exit) = scatter_exit(seed, cell)
++            && used & (1 << exit) == 0
++        {
++            return Some(cell);
++        }
++    }
++    Some(fallback)
+ }
+ 
+ /// `CellClass::Scatter_Objects @ 0x00481670` on `layer`'s list (`+0xE4`
+@@ -785,11 +869,8 @@ pub(crate) fn scatter_target_cell_from(
+     let Some((actor, status)) = entities.get_with_status(firer) else {
+         return;
+     };
+-    let source = super::ground_pose::object_location(
+-        actor,
+-        status.on_bridge(),
+-        resolved_terrain.as_ref(),
+-    );
++    let source =
++        super::ground_pose::object_location(actor, status.on_bridge(), resolved_terrain.as_ref());
+     let cells = resolved_terrain
+         .as_ref()
+         .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
+diff --git a/src/sim/movement/scatter_tests.rs b/src/sim/movement/scatter_tests.rs
+index 5ee40cfd8f84cde35440dab7fec8e251168ef972..490f39152e57293b61aedffba963438c456be8c1 100644
+--- a/src/sim/movement/scatter_tests.rs
++++ b/src/sim/movement/scatter_tests.rs
+@@ -6,6 +6,53 @@ use crate::sim::movement::foot_coordinate::foot_navigation_coordinate;
+ use crate::sim::movement::{FacingClass, locomotor::LocomotorState};
+ use crate::sim::world::owner_is_human;
+ 
++#[test]
++fn explicit_scatter_fans_out_for_every_first_bearing() {
++    assert!(ScatterFlags::command().player_order);
++    assert!(!ScatterFlags::new(true, false).player_order);
++    for first in 0..8 {
++        let mut used = 1u8 << first;
++        for _ in 0..2 {
++            let dest = fan_out_cell((5, 5), used, |p| {
++                p.map(|(x, y)| (x as u16, y as u16)).or(Some((5, 4)))
++            })
++            .unwrap();
++            let next = scatter_exit((5, 5), dest).unwrap();
++            for prev in 0..8 {
++                if used & (1 << prev) != 0 {
++                    assert!((2..=6).contains(&next.abs_diff(prev)));
++                }
++            }
++            used |= 1 << next;
++        }
++        assert_eq!(used.count_ones(), 3);
++    }
++}
++
++#[test]
++fn explicit_scatter_retries_blocked_bearings_and_preserves_only_exit() {
++    let seed = (5, 5);
++    let north = (5, 4);
++    let east = (6, 5);
++    assert_eq!(
++        fan_out_cell(seed, 1, |p| if p == Some((6, 5)) {
++            Some(east)
++        } else {
++            Some(north)
++        }),
++        Some(east)
++    );
++    assert_eq!(fan_out_cell(seed, 1, |_| Some(north)), Some(north));
++    assert_eq!(fan_out_cell(seed, 1, |_| None), None);
++    let far = fan_out_cell(seed, 1, |p| match p {
++        Some((7, 5)) => Some((7, 5)),
++        _ => Some((5, 3)),
++    });
++    assert_eq!(far, Some((7, 5)));
++    assert_eq!(scatter_exit(seed, (5, 5)), None);
++    assert_eq!(scatter_exit(seed, (5, 3)), Some(0));
++}
++
+ fn no_rules() -> RuleSet {
+     RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str("")).unwrap()
+ }
+@@ -399,6 +446,7 @@ fn unit_null_arm_matches_original_execution() {
+             sim.map.overlay_grid.as_ref(),
+             sim.session.binary_frame(),
+             unit,
++            false,
+             &rules,
+         );
+         assert_eq!(cell.is_some(), found, "{input}");
+diff --git a/src/sim/movement/state.rs b/src/sim/movement/state.rs
+index 6533fb6a38e4879fdaba6b7db0d2e9b9d2793436..454d8f66112a37253436ce367deb45312e648cc1 100644
+--- a/src/sim/movement/state.rs
++++ b/src/sim/movement/state.rs
+@@ -153,11 +153,24 @@ impl OccupationEnable {
+ pub struct ScatterFlags {
+     pub forced: bool,
+     pub no_kidding: bool,
++    /// Explicit command only. Idle, damage and ejection also use forced scatter.
++    pub player_order: bool,
+ }
+ 
+ impl ScatterFlags {
+     pub const fn new(forced: bool, no_kidding: bool) -> Self {
+-        Self { forced, no_kidding }
++        Self {
++            forced,
++            no_kidding,
++            player_order: false,
++        }
++    }
++
++    pub const fn command() -> Self {
++        Self {
++            player_order: true,
++            ..Self::new(true, false)
++        }
+     }
+ }
+ 
+diff --git a/src/sim/production/construction_options_tests.rs b/src/sim/production/construction_options_tests.rs
+index 76f6e9d4353462fa27a645502101f1daa3af91c8..51435ea6350b0855e5f19206bac592058a456f6e 100644
+--- a/src/sim/production/construction_options_tests.rs
++++ b/src/sim/production/construction_options_tests.rs
+@@ -11,6 +11,50 @@ use crate::sim::temporal::TemporalState;
+ use crate::sim::world::intern_rule_type_ids;
+ use std::fmt::Write;
+ 
++#[test]
++fn mo_enhanced_decoys_stay_in_scenarios_but_out_of_both_sidebar_passes() {
++    let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
++        "[Countries]\n0=C0\n[C0]\nSide=GDI\n\
++         [BuildingTypes]\n0=Yard\n1=YACNST\n2=YACXST\n3=YATECH\n4=YATXCH\n5=YAPPET\n6=YAPPXT\n\
++         [VehicleTypes]\n0=XPCV\n\
++         [Yard]\nStrength=1000\nTechLevel=-1\nFactory=BuildingType\nOwner=C0\n\
++         [YACNST]\nStrength=100\nTechLevel=1\nOwner=C0\n\
++         [YACXST]\nStrength=100\nTechLevel=1\nOwner=C0\nFakeOf=YACNST\nBuildCat=Combat\n\
++         [YATECH]\nStrength=100\nTechLevel=1\nOwner=C0\n\
++         [YATXCH]\nStrength=100\nTechLevel=1\nOwner=C0\nFakeOf=YATECH\nBuildCat=Combat\n\
++         [YAPPET]\nStrength=100\nTechLevel=1\nOwner=C0\n\
++         [YAPPXT]\nStrength=100\nTechLevel=1\nOwner=C0\nFakeOf=YAPPET\nBuildCat=Combat\n\
++         [XPCV]\nStrength=100\nOwner=C0\nTechLevel=1\n",
++    ))
++    .unwrap();
++    let mut sim = Simulation::new();
++    intern_rule_type_ids(&mut sim.interner, &rules);
++    sim.resolve_type_handles(&rules);
++    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
++    let country = sim.interner.intern("C0");
++    let owner = sim.interner.intern("H");
++    sim.houses
++        .register(HouseState::new(owner, 0, Some(country), true, 1000, 10));
++    sim.session.set_current_house_for_test(Some(owner));
++    let yard = sim.spawn_object("Yard", "H", 8, 8, 0, &rules).unwrap();
++    sim.discover_techno_for_test(yard, owner, crate::sim::world::UninitContext::new(&rules));
++    let button = |id| BuildTypeId::new(sim.interner.get(id).unwrap(), ObjectCategory::Building);
++    let real = ["YACNST", "YATECH", "YAPPET"].map(button);
++    let decoys = ["YACXST", "YATXCH", "YAPPXT"].map(button);
++    assert_eq!(initial_construction_options(&sim, &rules), real);
++    assert_eq!(construction_options_for_owner(&sim, &rules, owner), real);
++    assert!(build_options_for_types(&sim, &rules, "H", decoys).is_empty());
++    assert!(!is_mo_decoy_building(rules.object("XPCV").unwrap()));
++    assert_eq!(
++        rules
++            .all_objects()
++            .filter(|obj| is_mo_decoy_building(obj))
++            .count(),
++        3
++    );
++    sim.spawn_object("YACXST", "H", 14, 14, 0, &rules).unwrap();
++}
++
+ /// One Allied yard, a type with a prerequisite, and a type at `BuildLimit=1`.
+ fn draw_state_world() -> (Simulation, RuleSet, InternedId, u64) {
+     let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+diff --git a/src/sim/production/mod.rs b/src/sim/production/mod.rs
+index 90a87cb9de3cf35994b6b9cfc8921c070024d5d7..a4d7c3fcdd1ff5c6337b9ed156ca5d9285dae49b 100644
+--- a/src/sim/production/mod.rs
++++ b/src/sim/production/mod.rs
+@@ -122,7 +122,7 @@ pub(crate) use self::production_sell::leave_sell_back;
+ pub(crate) use self::production_spawn::is_weapons_factory;
+ pub use self::production_tech::{
+     all_build_options_for_owner, build_options_for_types, cameo_draw_state,
+-    construction_options_for_owner, initial_construction_options,
++    construction_options_for_owner, initial_construction_options, is_mo_decoy_building,
+ };
+ pub use self::production_tech::{
+     building_base_foundation_cells, building_movement_blocking_cells,
+diff --git a/src/sim/production/production_placement.rs b/src/sim/production/production_placement.rs
+index daea3442a88788a6a9c4dbed1ea2ec7ac073eb0b..353d9d282f9a3a84e12255e53505247dfb06bbf3 100644
+--- a/src/sim/production/production_placement.rs
++++ b/src/sim/production/production_placement.rs
+@@ -1278,10 +1278,8 @@ fn evaluate_resolved_building_placement(
+ }
+ 
+ impl Simulation {
+-    /// Whether an offline cheat building-upgrade can be installed on a host
+-    /// at `cell`. Shares the ordinary upgrade-host predicate so the preview
+-    /// and the cheat placement never disagree.
+-    pub(crate) fn cheat_upgrade_host_admits(
++    /// Same owner, type and capacity check as authoritative upgrade installation.
++    pub fn upgrade_host_admits(
+         &self,
+         owner: InternedId,
+         obj: &ObjectType,
+diff --git a/src/sim/production/production_placement_tests.rs b/src/sim/production/production_placement_tests.rs
+index e1fbdd7f4e4eed0da428401a88bfa4aaf502fe44..fd28a1b18f10869e6c6f245319841aff1ddf0809 100644
+--- a/src/sim/production/production_placement_tests.rs
++++ b/src/sim/production/production_placement_tests.rs
+@@ -1161,6 +1161,11 @@ fn shrouded_placement_markers_require_proximity_and_a_resolved_to_tile() {
+         // A compatible upgrade host independently admits placement.
+         if upgrade_host {
+             assert!(preview.valid);
++            assert!(sim.upgrade_host_admits(viewer, obj, host, &rules));
++            assert!(!sim.upgrade_host_admits(viewer, obj, near, &rules));
++            assert!(!sim.upgrade_host_admits(viewer, obj, (10, 10), &rules));
++            let other = sim.interner.intern("Other");
++            assert!(!sim.upgrade_host_admits(other, obj, host, &rules));
+         } else {
+             assert_eq!(preview.reason, Some(BuildingPlacementError::BlockedTerrain));
+         }
+diff --git a/src/sim/production/production_tech.rs b/src/sim/production/production_tech.rs
+index 7661c768069232b44005add840bc4f78d3b49547..891a50383a72836243e3c37adedaf50df5c1aab2 100644
+--- a/src/sim/production/production_tech.rs
++++ b/src/sim/production/production_tech.rs
+@@ -26,6 +26,17 @@ use crate::sim::world::gated::DebugTools;
+ #[path = "construction_options_tests.rs"]
+ mod construction_options_tests;
+ 
++/// MO 3.3.6's three purchasable Scorpion Cell building decoys. They are
++/// also offered to other countries in shared-tech modes. This is a menu
++/// preference only: keep native AI, existing objects and scenario triggers
++/// on their original rules. In particular, don't hide FakeOf vehicles.
++pub fn is_mo_decoy_building(object: &ObjectType) -> bool {
++    object.category == ObjectCategory::Building
++        && ["YACXST", "YATXCH", "YAPPXT"]
++            .iter()
++            .any(|id| object.id.eq_ignore_ascii_case(id))
++}
++
+ /// House4F9280..4F92D2's local membership pass, in House+6C order.
+ /// AddCameo attempts precede Strip Recalculate; retention is a separate query.
+ /// Original controls: tools/can_build_construction_options.json.
+@@ -141,6 +152,7 @@ fn append_construction_options(
+     };
+     for id in rules.type_array_ids(category) {
+         if let Some(object) = rules.object_in_category(category, id)
++            && !is_mo_decoy_building(object)
+             && can_build(
+                 entities,
+                 interner,
+@@ -185,6 +197,9 @@ fn build_option_among(
+     factories: Option<&FactoryRoster<'_>>,
+     obj: &ObjectType,
+ ) -> Option<BuildOption> {
++    if is_mo_decoy_building(obj) {
++        return None;
++    }
+     let reason = match owner {
+         Some(owner_id) => sidebar_state(
+             entities,
+diff --git a/src/sim/scenario_tests/world/move_sound_tests.rs b/src/sim/scenario_tests/world/move_sound_tests.rs
+index 50eb9b184ae902f0b40a2ef02400a402066f11c8..f729f4d6d94fe94d0d7105a54ebaf47785075dd4 100644
+--- a/src/sim/scenario_tests/world/move_sound_tests.rs
++++ b/src/sim/scenario_tests/world/move_sound_tests.rs
+@@ -18,6 +18,81 @@ use crate::sim::world::sim_state_access::retain_process_state_for_load;
+ use crate::util::fixed_math::SimFixed;
+ use serde_json::{Value, json};
+ 
++#[test]
++fn mo_kirov_airborne_translation_starts_and_keeps_move_loop() {
++    use crate::rules::ini_parser::IniFile;
++    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
++    use crate::sim::command::Command;
++
++    let rules = RuleSet::from_ini_with_fixed_art_and_sounds_for_test(
++        &clear_ground_ini(
++            "[VehicleTypes]\n0=ZEP\n[ZEP]\nStrength=2000\nSpeed=9\nROT=3\n\
++             Locomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\n\
++             SpeedType=Hover\nMovementZone=Fly\nBalloonHover=yes\n\
++             JumpjetHeight=900\nJumpjetClimb=15\nJumpjetSpeed=9\n\
++             JumpjetTurnRate=3\nJumpjetAccel=10\nJumpjetTurn=yes\nJumpjetNoWobbles=no\n\
++             MoveSound=KirovMoveLoop\n",
++        ),
++        &IniFile::empty(),
++        &["KirovMoveLoop"],
++    )
++    .unwrap();
++    let mut sim = rival_arena(&rules, 31);
++    sim.intern_rule_type_ids(&rules);
++    sim.resolve_type_handles(&rules);
++    let owner = sim.test_parts().interner.get("Americans").unwrap();
++    sim.test_parts_mut()
++        .session
++        .set_current_house_for_test(Some(owner));
++    let id = sim
++        .spawn_object("ZEP", "Americans", 10, 10, 64, &rules)
++        .unwrap();
++    let location = |sim: &Simulation| {
++        Simulation::movement_sound_world(sim.test_parts().substrate.entities.get(id).unwrap())
++    };
++    let start = location(&sim);
++    assert!(sim.apply_command(
++        "Americans",
++        &Command::Move {
++            entity_id: id,
++            target_rx: 20,
++            target_ry: 10
++        },
++        Some(&rules),
++    ));
++    let mut started = false;
++    for _ in 0..150 {
++        let frame = sim
++            .advance_app_frame(
++                &[],
++                &rules,
++                33,
++                TickLane::Ordinary,
++                &mut super::FrameEffects::default(),
++            )
++            .unwrap();
++        started |= frame.sound_events.iter().any(|event| {
++            matches!(event,
++            SimSoundEvent::AnimationStarted { anim_id, sound_id, .. }
++                if *anim_id == id && sound_id.name_in(&rules).eq_ignore_ascii_case("KirovMoveLoop"))
++        });
++    }
++    let end = location(&sim);
++    assert!(
++        end.z > 0 && end.x > start.x,
++        "no forward flight: {start:?} -> {end:?}"
++    );
++    assert!(started, "no KirovMoveLoop on this airship");
++    assert!(
++        sim.test_parts()
++            .substrate
++            .entities
++            .move_sound(id)
++            .unwrap()
++            .is_active()
++    );
++}
++
+ fn actor_state(sim: &Simulation, id: u64) -> Value {
+     let hot = sim.test_parts().substrate.entities.hot_of(id).unwrap();
+     json!({
+diff --git a/src/sim/skirmish_cheats.rs b/src/sim/skirmish_cheats.rs
+index f4bb7fd0afdc8934ad698d425c1266bb15af9181..397796615f472d4742f7fcc5aca94bbc92cd18ba 100644
+--- a/src/sim/skirmish_cheats.rs
++++ b/src/sim/skirmish_cheats.rs
+@@ -96,7 +96,7 @@ fn cheat_building_admits(
+     registry: &OverlayTypeRegistry,
+ ) -> bool {
+     if object.building_upgrade().host().is_some() {
+-        return sim.cheat_upgrade_host_admits(owner, object, cell, rules);
++        return sim.upgrade_host_admits(owner, object, cell, rules);
+     }
+     can_place_building_at(
+         sim.playfield_bounds(),
+diff --git a/src/sim/team_script_vm/mod.rs b/src/sim/team_script_vm/mod.rs
+index 63ecd968088270e76a1496f9d125b84cd6259743..19a0bc9a8c10f3d7c94a0495738bcfba4c1352b2 100644
+--- a/src/sim/team_script_vm/mod.rs
++++ b/src/sim/team_script_vm/mod.rs
+@@ -1187,6 +1187,59 @@ impl TeamScriptVm {
+             .is_some_and(|metadata| metadata.transports_return_on_unload())
+     }
+ 
++    /// A seat bot takes over military decisions, but MO co-op uses a
++    /// single-vehicle team to implement the map's starting loadout. The
++    /// script, not the bot, decides when to deploy (9) or remove (37) the
++    /// vehicle. Never let a regular AI team, reinforcement convoy or
++    /// multi-step program use this exception.
++    fn module_controls_team(
++        &self,
++        team: &TeamScriptState,
++        starts_with_bases: bool,
++        interner: &crate::sim::intern::StringInterner,
++        houses: &crate::sim::houses::Houses,
++        modules: &crate::sim::ext_modules::ExtModules,
++    ) -> bool {
++        use crate::rules::team_ai_ini::TeamAiDefinitionSource::Scenario;
++        if !crate::sim::ext_modules::module_claims(
++            houses,
++            modules,
++            team.owner,
++            vera20k_wasm_ext_abi::DOMAIN_FORCES,
++        ) {
++            return false;
++        }
++        let Some(index) = houses.index_of(team.owner) else {
++            return true;
++        };
++        let [entry] = self.task_force_entries(team) else {
++            return true;
++        };
++        let setup = starts_with_bases
++            && modules.claims().is_bot_house(index)
++            && entry.count == 1
++            && entry.member_type.category == crate::rules::object_type::ObjectCategory::Vehicle
++            && matches!(interner.resolve(entry.member_type.id), "AMCV" | "SMCV" | "PCV")
++            && team
++                .team_type_id
++                .and_then(|id| self.definitions.team_type_ini(id))
++                .is_some_and(|meta| {
++                    meta.source == Scenario
++                        && matches!(meta.house(), Some(TeamTypeHouse::PlayerAt(0 | 1)))
++                })
++            && self.definitions.script(team.script_id).is_some_and(|script| {
++                script.source == Scenario
++                    && matches!(
++                        script.actions.as_slice(),
++                        [TeamScriptAction {
++                            action_id: 9 | 37,
++                            argument: 0
++                        }]
++                    )
++            });
++        !setup
++    }
++
+     /// The team's TaskForce entries, none for a team without a TeamType.
+     fn task_force_entries(&self, team: &TeamScriptState) -> &[TeamTaskForceEntry] {
+         team.task_force_id
+diff --git a/src/sim/team_script_vm/parallel_team.rs b/src/sim/team_script_vm/parallel_team.rs
+index 025b9f196c1dac4616004b4c7b12244ee9f59445..6dfbdb92f2fba053a215fa56cc7f44f98a4a777a 100644
+--- a/src/sim/team_script_vm/parallel_team.rs
++++ b/src/sim/team_script_vm/parallel_team.rs
+@@ -45,7 +45,7 @@ use crate::map::resolved_terrain::{ResolvedTerrainGrid, SharedCellDummy};
+ use crate::rules::ruleset::RuleSet;
+ use crate::sim::cell_rect::PlayfieldBounds;
+ use crate::sim::entity_store::EntityStore;
+-use crate::sim::ext_modules::{ExtModules, module_claims};
++use crate::sim::ext_modules::ExtModules;
+ use crate::sim::game_entity::GameEntity;
+ use crate::sim::house_diplomacy::HouseAlliances;
+ use crate::sim::houses::Houses;
+@@ -720,11 +720,12 @@ fn prepare_range_into<'a>(
+                 center: None,
+             };
+             let blocked = !runs
+-                || module_claims(
++                || view.teams.module_controls_team(
++                    team,
++                    view.session.game_options().bases,
++                    view.interner,
+                     view.houses,
+                     view.ext_modules,
+-                    team.owner,
+-                    vera20k_wasm_ext_abi::DOMAIN_FORCES,
+                 )
+                 || team.waits_out_suspension(current_frame);
+             if blocked {
+diff --git a/src/sim/team_script_vm/team_ai.rs b/src/sim/team_script_vm/team_ai.rs
+index df46adbae8d0e36bc285fec7f8ebd73e097ffaa1..2d1f716231b2982031381a696a754fdc91a4b02d 100644
+--- a/src/sim/team_script_vm/team_ai.rs
++++ b/src/sim/team_script_vm/team_ai.rs
+@@ -38,7 +38,6 @@ use crate::sim::world::FirestormHouses;
+ use crate::sim::cell_rect::PlayfieldBounds;
+ use crate::sim::combat::in_range::techno_can_fire_at_target;
+ use crate::sim::entity_store::{EntityStore, HotStatus};
+-use crate::sim::ext_modules::module_claims;
+ use crate::sim::house_diplomacy::HouseAlliances;
+ use crate::sim::world::house_threat_at_cell;
+ use crate::sim::houses::Houses;
+@@ -962,11 +961,12 @@ fn team_ai_in(
+     let Some(team) = sim.team_script_vm().vm().teams.get_by_hint(at, team_id) else {
+         return;
+     };
+-    if module_claims(
++    if sim.team_script_vm().vm().module_controls_team(
++        team,
++        sim.session().game_options().bases,
++        sim.interner(),
+         sim.houses(),
+         sim.ext_modules(),
+-        team.owner,
+-        vera20k_wasm_ext_abi::DOMAIN_FORCES,
+     ) {
+         return;
+     }
+diff --git a/src/sim/world/world_commands.rs b/src/sim/world/world_commands.rs
+index 83c2d6cec5df0a386bc1e8c39c341df84b12677b..2b74b5d6021cc8b26a0e856ad781b92aa6d0a43b 100644
+--- a/src/sim/world/world_commands.rs
++++ b/src/sim/world/world_commands.rs
+@@ -907,7 +907,7 @@ impl Simulation {
+                 if let Err(cause) = self.scatter(
+                     *entity_id,
+                     None,
+-                    crate::sim::movement::ScatterFlags::new(true, false),
++                    crate::sim::movement::ScatterFlags::command(),
+                     rules,
+                     overlay_registry,
+                     frame_effects,
+diff --git a/src/ui/main_menu_dialogs/options.rs b/src/ui/main_menu_dialogs/options.rs
+index 3d41e7260813985e891076a9bd3bf40355acc11c..b54b7b75fb7d70017133fe82502ba734c324a287 100644
+--- a/src/ui/main_menu_dialogs/options.rs
++++ b/src/ui/main_menu_dialogs/options.rs
+@@ -423,6 +423,26 @@ impl ZoomGeometry {
+                 src_height = (src_width * 3 / 4).max(1);
+             }
+         }
++        Self::centered(window_width, window_height, src_width, src_height, percent)
++    }
++
++    /// Fit a launcher-selected battle without changing the visible map with desktop DPI.
++    /// A surface smaller than the request uses native pixels (no downsampling pass).
++    pub fn fit_battle(width: u32, height: u32, (w, h): (u32, u32)) -> Self {
++        if w == 0 || h == 0 || width < w || height < h {
++            return Self::new(width, height, 100, FrameShape::Window);
++        }
++        let percent = (width * 100 / w).min(height * 100 / h);
++        Self::centered(width, height, w, h, percent)
++    }
++
++    fn centered(
++        window_width: u32,
++        window_height: u32,
++        src_width: u32,
++        src_height: u32,
++        percent: u32,
++    ) -> Self {
+         let zoom = Self {
+             percent,
+             src_width,
+@@ -1044,6 +1064,7 @@ pub enum LauncherComboId {
+     /// The `[VERA] GraphicsAPI=` list: the renderer, from the next start;
+     /// on the page where it chooses anything ([`HAS_GRAPHICS_API`]).
+     GraphicsApi,
++    RenderGpu,
+     /// The `[VERA] AudioOutput=` list: the system default, or one playback
+     /// device; applied at once ([`HAS_AUDIO_OUTPUT`]).
+     AudioOutput,
+@@ -1463,7 +1484,7 @@ impl Setting {
+             Self::Checkbox(
+                 LauncherCheckboxId::VSync | LauncherCheckboxId::HighRefreshRateInBattle,
+             ) => HAS_VSYNC,
+-            Self::List(LauncherComboId::GraphicsApi) => HAS_GRAPHICS_API,
++            Self::List(LauncherComboId::GraphicsApi | LauncherComboId::RenderGpu) => HAS_GRAPHICS_API,
+             Self::List(LauncherComboId::AudioOutput) => HAS_AUDIO_OUTPUT,
+             Self::Checkbox(LauncherCheckboxId::HdMapPreviews) => HAS_HD_MAP_PREVIEWS,
+             Self::List(LauncherComboId::Copilot)
+@@ -1523,6 +1544,7 @@ pub const ROWS: &[Row] = {
+         row!(Display, List(Zoom), "Zoom"),
+         row!(Display, List(Display), "Display"),
+         row!(Display, List(GraphicsApi), "GraphicsApi"),
++        row!(Display, List(RenderGpu), "RenderGpu"),
+         row!(Display, List(ColorVision), "ColorVision"),
+         row!(Display, Slider(HouseColorStrength), "HouseColorStrength"),
+         row!(
+@@ -1826,6 +1848,7 @@ pub enum LauncherOptionsEvent {
+     PhobosSelected(crate::util::phobos_launch::PhobosSetting),
+     /// The `[VERA] GraphicsAPI=` list's pick, read at the next start.
+     GraphicsApiSelected(GraphicsApi),
++    RenderGpuSelected(usize),
+     ColorVisionModeSelected(ColorVisionMode),
+     /// The HD art list's pick, applied to the next frame.
+     HdLookSelected(HdLook),
+@@ -1914,6 +1937,7 @@ pub struct LauncherOptionsValues {
+     pub phobos: crate::util::phobos_launch::PhobosSetting,
+     /// The Graphics API list's choice; it applies from the next start.
+     pub graphics_api: GraphicsApi,
++    pub render_gpu: usize,
+     pub color_vision: ColorVisionMode,
+     /// Whether HD art is on.
+     pub hd_look: HdLook,
+@@ -1980,6 +2004,7 @@ impl Default for LauncherOptionsValues {
+             npatch: Default::default(),
+             phobos: Default::default(),
+             graphics_api: GraphicsApi::default(),
++            render_gpu: 0,
+             color_vision: ColorVisionMode::default(),
+             hd_look: HdLook::default(),
+             font: ClientFont::default(),
+@@ -2583,6 +2608,7 @@ impl OptionsDialogState {
+             E::NpatchSelected(setting) => v.npatch = *setting,
+             E::PhobosSelected(setting) => v.phobos = *setting,
+             E::GraphicsApiSelected(api) => v.graphics_api = *api,
++            E::RenderGpuSelected(index) => v.render_gpu = *index,
+             E::ColorVisionModeSelected(mode) => v.color_vision = *mode,
+             E::HdLookSelected(look) => v.hd_look = *look,
+             E::FontSelected(font) => v.font = *font,
+@@ -2704,6 +2730,27 @@ mod tests {
+     use crate::ui::main_menu_dialogs::options::shell::LauncherOptionsLayout;
+     use crate::ui::shell::geom::RectPx;
+ 
++    #[test]
++    fn mo_video_geometry_matches_launcher_and_pointer() {
++        let target = (1920, 1080);
++        let z = ZoomGeometry::fit_battle(3840, 2160, target);
++        assert_eq!((z.src_width, z.src_height), target);
++        assert_eq!(z.percent, 200);
++        assert!(z.is_sharp());
++        assert_eq!(z.frame_size(), (3840, 2160));
++        assert_eq!(z.origin, (0, 0));
++        assert_eq!(z.window_to_source(1920.0, 1080.0), (960.0, 540.0));
++        assert!(ZoomGeometry::fit_battle(1920, 1080, target).is_whole_window(1920, 1080));
++        assert!(ZoomGeometry::fit_battle(1280, 720, target).is_whole_window(1280, 720));
++        let z = ZoomGeometry::fit_battle(3840, 2054, target);
++        assert_eq!((z.src_width, z.src_height), target);
++        assert_eq!(z.origin, (96, 1));
++        assert_eq!(z.source_to_window(0.0, 0.0), (96.0, 1.0));
++        let z = ZoomGeometry::fit_battle(3840, 2160, (2560, 1440));
++        assert_eq!(z.percent, 150);
++        assert_eq!(z.frame_size(), (3840, 2160));
++    }
++
+     /// The frame's cues and events.
+     fn drained(state: &mut OptionsDialogState) -> (Vec<PageCue>, Vec<LauncherOptionsEvent>) {
+         let output = state.drain_output();
+diff --git a/src/ui/main_menu_dialogs/options/shell.rs b/src/ui/main_menu_dialogs/options/shell.rs
+index 54eda57e1f5009c32556dc24dd9202276f3f770a..01fe7eaeee468b2bbfecdde7571f7e602ea2d937 100644
+--- a/src/ui/main_menu_dialogs/options/shell.rs
++++ b/src/ui/main_menu_dialogs/options/shell.rs
+@@ -348,6 +348,7 @@ pub struct LauncherOptionsLayout {
+     /// A battle's frame in this window at the chosen zoom and shape: the
+     /// sidebar list depends on it.
+     battle_frame: (u32, u32),
++    launcher_size: Option<(u32, u32)>,
+     /// The window's scale factor in percent (`Zoom::screen_density_percent`),
+     /// which Android's `Zoom::Auto` row reads.
+     density_percent: u32,
+@@ -648,6 +649,7 @@ impl LauncherOptionsLayout {
+             scale,
+             screen: size,
+             battle_frame: size,
++            launcher_size: None,
+             density_percent: 100,
+             surface: OptionsSurface::Launcher,
+         })
+@@ -722,6 +724,7 @@ impl LauncherOptionsLayout {
+                 scale,
+                 screen: size,
+                 battle_frame: size,
++                launcher_size: None,
+                 density_percent: 100,
+                 surface: OptionsSurface::Launcher,
+             };
+@@ -776,6 +779,7 @@ impl LauncherOptionsLayout {
+             scale,
+             screen: size,
+             battle_frame: size,
++            launcher_size: None,
+             density_percent: 100,
+             surface: OptionsSurface::Launcher,
+         }
+@@ -903,6 +907,7 @@ impl LauncherOptionsLayout {
+             scale: crate::ui::shell::geom::RETAIL_SCALE,
+             screen: window,
+             battle_frame: window,
++            launcher_size: None,
+             density_percent: 100,
+             surface: OptionsSurface::InGame {
+                 template,
+@@ -1101,6 +1106,7 @@ impl LauncherOptionsLayout {
+             scale,
+             screen: size,
+             battle_frame: size,
++            launcher_size: None,
+             density_percent: 100,
+             surface: OptionsSurface::EscMenu(scale.scale_rect(body)),
+         }
+@@ -1113,6 +1119,12 @@ impl LauncherOptionsLayout {
+         self
+     }
+ 
++    /// A launcher override also changes the resolution shown for Auto.
++    pub fn with_launcher_size(mut self, size: Option<(u32, u32)>) -> Self {
++        self.launcher_size = size;
++        self
++    }
++
+     /// The same page with the window's scale factor (`Window::scale_factor`),
+     /// for Android's `Zoom::Auto` label.
+     pub fn with_screen_density(mut self, scale_factor: f64) -> Self {
+@@ -1502,6 +1514,15 @@ impl OptionsDialogState {
+                 let (screen, original_shape) =
+                     (layout.screen, v[LauncherCheckboxId::OriginalShape]);
+                 let label = |zoom: &Zoom| {
++                    if *zoom == Zoom::Auto && !original_shape
++                        && let Some(target) = layout.launcher_size
++                    {
++                        let frame = super::ZoomGeometry::fit_battle(screen.0, screen.1, target);
++                        return crate::i18n::tr_fill(
++                            "VERA:ZoomAuto",
++                            &[("width", &frame.src_width), ("height", &frame.src_height)],
++                        );
++                    }
+                     super::zoom_label_at_density(
+                         *zoom,
+                         screen,
+@@ -1577,6 +1598,18 @@ impl OptionsDialogState {
+                 |s| super::phobos_label(*s),
+                 E::PhobosSelected,
+             ),
++            LauncherComboId::RenderGpu => {
++                let cards = crate::util::config::adapter_choices();
++                LauncherList::new(
++                    (0..cards.len().max(1)).collect(),
++                    &v.render_gpu,
++                    |&i| match cards.get(i) {
++                        Some(name) if i > 0 => name.trim_start_matches("NVIDIA GeForce ").to_owned(),
++                        _ => tr("VERA:GraphicsApiAuto"),
++                    },
++                    E::RenderGpuSelected,
++                )
++            }
+             LauncherComboId::GraphicsApi => LauncherList::new(
+                 super::GraphicsApi::choices(),
+                 &v.graphics_api,
+@@ -2198,6 +2231,14 @@ mod tests {
+         )
+     }
+ 
++    #[test]
++    fn mo_video_auto_label_reports_the_requested_frame() {
++        let layout = LauncherOptionsLayout::new(3840, 2160, Category::Display)
++            .with_launcher_size(Some((1920, 1080)));
++        let list = state().shell_list(LauncherComboId::Zoom, &layout);
++        assert!(list.face.contains("1920x1080"), "{}", list.face);
++    }
++
+     /// A category's page in the retail 800x600 window.
+     fn page(category: Category) -> LauncherOptionsLayout {
+         LauncherOptionsLayout::new(800, 600, category)
+diff --git a/src/ui/main_menu_dialogs/options/shell/launcher_pages.rs b/src/ui/main_menu_dialogs/options/shell/launcher_pages.rs
+index 43845ca4a477902f28850e4191ed11cc29e2aefc..da71905fd198f825f517f13dc188edd38b130dd4 100644
+--- a/src/ui/main_menu_dialogs/options/shell/launcher_pages.rs
++++ b/src/ui/main_menu_dialogs/options/shell/launcher_pages.rs
+@@ -151,21 +151,31 @@ pub(super) fn controls(
+             let inset = if plain_display { 24 } else { 0 };
+             section(&mut row, Category::Display, 46 + inset);
+             slider(&mut row, Slider::Detail, x, 67 + inset, 181);
+-            combo(&mut row, Combo::Zoom, right, 67 + inset);
++            let gpu_list = HAS_GRAPHICS_API && plan.shows_system(SystemElement::GraphicsApi);
++            if !gpu_list {
++                combo(&mut row, Combo::Zoom, right, 67 + inset);
++            }
+             check(&mut row, Check::FullScreen, x, 128 + inset);
+             let show_language_here = plan.shows_main_page_language();
+             let show_display_device =
+                 HAS_VSYNC && plan.shows_system(SystemElement::DisplayDevice);
+             let show_graphics_api =
+                 HAS_GRAPHICS_API && plan.shows_system(SystemElement::GraphicsApi);
+-            if show_language_here {
++            if show_graphics_api {
++                let mut y = 65;
++                for id in [Some(Combo::Zoom), if show_language_here { Some(Combo::Language) }
++                    else { show_display_device.then_some(Combo::Display) },
++                    Some(Combo::GraphicsApi), Some(Combo::RenderGpu)].into_iter().flatten() {
++                    let setting = Setting::List(id);
++                    row(Control::Label(PageLabel::Caption(setting)), RectPx::new(right, y, 180, 17));
++                    row(Control::Setting(setting), RectPx::new(right, y+17, OPTIONS_COMBO_W, COMBO_FACE_H));
++                    y += 41;
++                }
++            } else if show_language_here {
+                 combo(&mut row, Combo::Language, right, 125 + inset);
+             } else if show_display_device {
+                 combo(&mut row, Combo::Display, right, 125 + inset);
+             }
+-            if show_graphics_api {
+-                combo(&mut row, Combo::GraphicsApi, right, 180);
+-            }
+             let mut left_y = 152;
+             if HAS_VSYNC && plan.shows_system(SystemElement::VSync) {
+                 check(&mut row, Check::VSync, x, left_y);
+@@ -181,9 +191,9 @@ pub(super) fn controls(
+             }
+             if plan.shows_option(OptionsControlKey::RenderInterpolation) {
+                 // RenderInterpolation spans both columns (width 390); keep it
+-                // clear of GraphicsApi (y=180..225) and Language/Display (y=125..176).
++                // clear of the last adapter list and Language/Display.
+                 let right_clear_y = if show_graphics_api {
+-                    225
++                    229
+                 } else if show_language_here || show_display_device {
+                     176
+                 } else {
+@@ -483,6 +493,8 @@ impl WideColumns {
+                 .then_some(Combo::Display),
+             (HAS_GRAPHICS_API && plan.shows_system(SystemElement::GraphicsApi))
+                 .then_some(Combo::GraphicsApi),
++            (HAS_GRAPHICS_API && plan.shows_system(SystemElement::GraphicsApi))
++                .then_some(Combo::RenderGpu),
+         ];
+         let mut y = y + WIDE_ROW_H;
+         for id in lists.into_iter().flatten() {
+diff --git a/src/util/config.rs b/src/util/config.rs
+index 8fa190fc49731b9f71c135a91bd1e5410db673e9..b2add60bf0fdeee1bc1f176af06460b333a0f279 100644
+--- a/src/util/config.rs
++++ b/src/util/config.rs
+@@ -23,6 +23,14 @@ use profile::{StartupIni, read_optional};
+ #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+ pub use profile::{publish_profile, select_game_folder};
+ 
++/// Enumerated by the desktop renderer. The first choice keeps wgpu's automatic selection.
++pub static RENDER_ADAPTERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
++pub static PREFERRED_ADAPTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++
++pub fn adapter_choices() -> &'static [String] {
++    RENDER_ADAPTERS.get().map(Vec::as_slice).unwrap_or_default()
++}
++
+ static SETTINGS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+ 
+ /// Resolve the switch before a packaged build changes working directory.

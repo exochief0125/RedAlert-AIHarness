@@ -1,0 +1,5 @@
+# A unified diff uses a single space for a blank context line.
+*.patch -text whitespace=-blank-at-eol,-space-before-tab
+LICENSE-GPL -text whitespace=-blank-at-eof
+LEGAL.md -text
+LICENSES/*.txt -text whitespace=-blank-at-eof
